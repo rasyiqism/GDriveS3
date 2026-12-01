@@ -13,7 +13,8 @@
         </button>
 
         <label
-          class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-neutral-900 text-white dark:bg-white dark:text-neutral-950 text-xs font-semibold rounded-lg shadow-2xs hover:scale-[1.02] active:scale-[0.98] cursor-pointer transition-all disabled:opacity-50"
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 bg-neutral-900 text-white dark:bg-white dark:text-neutral-950 text-xs font-semibold rounded-lg shadow-2xs hover:scale-[1.02] active:scale-[0.98] cursor-pointer transition-all"
+          :class="{ 'opacity-50 pointer-events-none': uploading }"
         >
           <AppIcon name="upload" class="w-3.5 h-3.5" />
           <span>{{ uploading ? "Mengunggah..." : "Unggah" }}</span>
@@ -318,7 +319,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from "vue";
+import { ref, computed, watch, onMounted } from "vue";
 import { useRoute } from "vue-router";
 import AppIcon from "../components/AppIcon.vue";
 import CreateFolderModal from "../components/CreateFolderModal.vue";
@@ -326,11 +327,12 @@ import FilePreviewModal from "../components/FilePreviewModal.vue";
 import PresignModal from "../components/PresignModal.vue";
 import { useToast } from "../composables/useToast";
 import { formatBytes } from "../lib/format";
+import { copyToClipboard } from "../lib/clipboard";
 import { optimizeImageFile } from "../lib/imageOptimizer";
 
 const route = useRoute();
 const toast = useToast();
-const bucketId = route.params.id as string;
+const bucketId = computed(() => route.params.id as string);
 
 const bucketName = ref("Loading...");
 const rawObjects = ref<any[]>([]);
@@ -432,15 +434,16 @@ function navigateUp() {
 
 async function loadData() {
   loading.value = true;
+  const id = bucketId.value;
   try {
     const bRes = await fetch("/api/buckets");
     if (bRes.ok) {
       const list = await bRes.json();
-      const curr = list.find((b: any) => b.id === bucketId);
-      if (curr) bucketName.value = curr.name;
+      const curr = list.find((b: any) => b.id === id);
+      bucketName.value = curr ? curr.name : "Bucket tidak ditemukan";
     }
 
-    const oRes = await fetch(`/api/buckets/${bucketId}/objects`);
+    const oRes = await fetch(`/api/buckets/${id}/objects`);
     if (oRes.ok) {
       rawObjects.value = await oRes.json();
     }
@@ -451,12 +454,19 @@ async function loadData() {
   }
 }
 
+watch(bucketId, () => {
+  currentPrefix.value = "";
+  searchQuery.value = "";
+  loadData();
+});
+
 async function uploadFileObject(file: File) {
+  const id = bucketId.value;
   const fullKey = `${currentPrefix.value}${file.name}`;
   const CHUNK_SIZE = 10 * 1024 * 1024; // 10MB chunk threshold
 
   if (file.size <= CHUNK_SIZE) {
-    const res = await fetch(`/api/buckets/${bucketId}/upload?key=${encodeURIComponent(fullKey)}`, {
+    const res = await fetch(`/api/buckets/${id}/upload?key=${encodeURIComponent(fullKey)}`, {
       method: "POST",
       headers: { "Content-Type": file.type || "application/octet-stream" },
       body: file,
@@ -473,7 +483,7 @@ async function uploadFileObject(file: File) {
   const totalParts = Math.ceil(file.size / CHUNK_SIZE);
   toast.info(`Mengunggah ${file.name} (${formatBytes(file.size)}) dalam ${totalParts} pecahan...`);
 
-  const initRes = await fetch(`/api/buckets/${bucketId}/multipart/initiate`, {
+  const initRes = await fetch(`/api/buckets/${id}/multipart/initiate`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -496,7 +506,7 @@ async function uploadFileObject(file: File) {
       const chunk = file.slice(start, end);
 
       const partRes = await fetch(
-        `/api/buckets/${bucketId}/multipart/part?uploadId=${uploadId}&partNumber=${partNum}`,
+        `/api/buckets/${id}/multipart/part?uploadId=${uploadId}&partNumber=${partNum}`,
         {
           method: "POST",
           headers: { "Content-Type": "application/octet-stream" },
@@ -512,7 +522,7 @@ async function uploadFileObject(file: File) {
       toast.info(`Progress ${file.name}: ${percent}% (${partNum}/${totalParts})`);
     }
 
-    const compRes = await fetch(`/api/buckets/${bucketId}/multipart/complete`, {
+    const compRes = await fetch(`/api/buckets/${id}/multipart/complete`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ key: fullKey, uploadId }),
@@ -523,7 +533,7 @@ async function uploadFileObject(file: File) {
       throw new Error(err.error || "Gagal menyelesaikan multipart upload");
     }
   } catch (err) {
-    await fetch(`/api/buckets/${bucketId}/multipart/abort`, {
+    await fetch(`/api/buckets/${id}/multipart/abort`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ uploadId }),
@@ -578,34 +588,62 @@ async function uploadFiles(files: File[]) {
 
 async function deleteObject(key: string) {
   if (!confirm(`Hapus file '${key}' dari Google Drive?`)) return;
-  const res = await fetch(`/api/buckets/${bucketId}/objects?key=${encodeURIComponent(key)}`, {
-    method: "DELETE",
-  });
-  if (res.ok) {
-    toast.success("File berhasil dihapus");
-    loadData();
-  } else {
-    toast.error("Gagal menghapus file");
+  try {
+    const res = await fetch(`/api/buckets/${bucketId.value}/objects?key=${encodeURIComponent(key)}`, {
+      method: "DELETE",
+    });
+    if (res.ok) {
+      toast.success("File berhasil dihapus");
+      loadData();
+    } else {
+      toast.error("Gagal menghapus file");
+    }
+  } catch {
+    toast.error("Kesalahan jaringan saat menghapus file");
   }
 }
 
 async function deleteFolder(folderPrefix: string) {
   const inside = rawObjects.value.filter((o) => o.key.startsWith(folderPrefix) && o.key !== folderPrefix);
-  if (inside.length > 0) {
-    if (!confirm(`Folder ini berisi ${inside.length} item. Hapus semua file di dalam '${folderPrefix}'?`)) return;
+  const confirmMsg =
+    inside.length > 0
+      ? `Folder ini berisi ${inside.length} item. Hapus semua file di dalam '${folderPrefix}'?`
+      : `Hapus folder kosong '${folderPrefix}'?`;
+  if (!confirm(confirmMsg)) return;
+
+  try {
     for (const obj of inside) {
-      await fetch(`/api/buckets/${bucketId}/objects?key=${encodeURIComponent(obj.key)}`, { method: "DELETE" });
+      const res = await fetch(`/api/buckets/${bucketId.value}/objects?key=${encodeURIComponent(obj.key)}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        toast.error(`Gagal menghapus objek '${obj.key}'`);
+        return;
+      }
     }
+    const markerRes = await fetch(
+      `/api/buckets/${bucketId.value}/objects?key=${encodeURIComponent(folderPrefix)}`,
+      { method: "DELETE" }
+    );
+    if (!markerRes.ok) {
+      toast.error("Gagal menghapus folder");
+      return;
+    }
+    toast.success("Folder berhasil dihapus");
+    loadData();
+  } catch {
+    toast.error("Kesalahan jaringan saat menghapus folder");
   }
-  await fetch(`/api/buckets/${bucketId}/objects?key=${encodeURIComponent(folderPrefix)}`, { method: "DELETE" });
-  toast.success("Folder berhasil dihapus");
-  loadData();
 }
 
-function copyS3Uri(key: string) {
+async function copyS3Uri(key: string) {
   const uri = `s3://${bucketName.value}/${key}`;
-  navigator.clipboard.writeText(uri);
-  toast.success(`Disalin: ${uri}`);
+  const ok = await copyToClipboard(uri);
+  if (ok) {
+    toast.success(`Disalin: ${uri}`);
+  } else {
+    toast.error("Gagal menyalin URI ke clipboard");
+  }
 }
 
 onMounted(() => {

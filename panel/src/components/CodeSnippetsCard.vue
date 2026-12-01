@@ -45,6 +45,7 @@
 import { ref, computed } from "vue";
 import AppIcon from "./AppIcon.vue";
 import { useToast } from "../composables/useToast";
+import { copyToClipboard } from "../lib/clipboard";
 
 const props = withDefaults(
   defineProps<{
@@ -131,8 +132,12 @@ force_path_style = true`;
   }
 });
 
-function copySnippet() {
-  navigator.clipboard.writeText(activeCode.value);
-  toast.success("Snippet disalin ke clipboard!");
+async function copySnippet() {
+  const ok = await copyToClipboard(activeCode.value);
+  if (ok) {
+    toast.success("Snippet disalin ke clipboard!");
+  } else {
+    toast.error("Gagal menyalin snippet");
+  }
 }
 </script>

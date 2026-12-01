@@ -31,8 +31,31 @@
         </RouterLink>
       </nav>
 
-      <!-- Bottom Profile / Info -->
+      <!-- Bottom External Links & Profile / Info -->
       <div class="p-3 border-t border-subtle space-y-2 shrink-0">
+        <div class="grid grid-cols-2 gap-1.5">
+          <a
+            href="https://gdrives3.crediblemark.com/"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-secondary hover:text-primary bg-canvas hover:bg-surface-raised border border-subtle transition-colors"
+            title="Buka Dokumentasi GDriveS3"
+          >
+            <AppIcon name="book-open" class="w-3.5 h-3.5 text-muted" />
+            <span>Docs</span>
+          </a>
+          <a
+            href="https://github.com/crediblemark-official/GDriveS3"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-secondary hover:text-primary bg-canvas hover:bg-surface-raised border border-subtle transition-colors"
+            title="Buka Repositori GitHub"
+          >
+            <AppIcon name="external-link" class="w-3.5 h-3.5 text-muted" />
+            <span>GitHub</span>
+          </a>
+        </div>
+
         <div class="p-2 rounded-lg bg-surface-raised/60 border border-subtle flex items-center justify-between gap-1">
           <button
             @click="showChangePassword = true"
@@ -72,7 +95,7 @@
             <h1 class="font-bold text-base tracking-tight truncate text-primary">{{ currentTitle }}</h1>
             <span class="hidden sm:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-mono font-medium bg-success-bg text-success border border-success-border">
               <span class="w-1.5 h-1.5 rounded-full bg-success animate-pulse"></span>
-              <span>S3 :9000</span>
+              <span>S3 :{{ s3Port }}</span>
             </span>
           </div>
         </div>
@@ -125,7 +148,7 @@
     </div>
 
     <!-- Mobile Navigation Drawer -->
-    <BottomSheet v-if="showMobileMenu" v-model="showMobileMenu" @close="showMobileMenu = false">
+    <BottomSheet v-model="showMobileMenu" @close="showMobileMenu = false">
       <div class="p-4 space-y-2">
         <div class="text-[11px] font-mono font-bold uppercase text-muted tracking-wider mb-2">Navigasi</div>
         <RouterLink
@@ -141,6 +164,26 @@
         </RouterLink>
 
         <div class="pt-4 border-t border-subtle space-y-1">
+          <a
+            href="https://gdrives3.crediblemark.com/"
+            target="_blank"
+            rel="noopener noreferrer"
+            @click="showMobileMenu = false"
+            class="w-full flex items-center gap-3 px-3 py-2.5 text-sm text-secondary font-medium rounded-lg hover:bg-surface-raised transition-colors"
+          >
+            <AppIcon name="book-open" class="w-4 h-4 text-muted" />
+            <span>Dokumentasi</span>
+          </a>
+          <a
+            href="https://github.com/crediblemark-official/GDriveS3"
+            target="_blank"
+            rel="noopener noreferrer"
+            @click="showMobileMenu = false"
+            class="w-full flex items-center gap-3 px-3 py-2.5 text-sm text-secondary font-medium rounded-lg hover:bg-surface-raised transition-colors"
+          >
+            <AppIcon name="external-link" class="w-4 h-4 text-muted" />
+            <span>GitHub</span>
+          </a>
           <button
             @click="showMobileMenu = false; showChangePassword = true"
             class="w-full flex items-center gap-3 px-3 py-2.5 text-sm text-secondary font-medium rounded-lg hover:bg-surface-raised transition-colors"
@@ -187,6 +230,7 @@ const showMobileMenu = ref(false);
 const showChangePassword = ref(false);
 const headerMounted = ref(false);
 const currentUserEmail = ref("admin@gdrives3.local");
+const s3Port = ref<number>(9000);
 const mustChangePassword = ref(false);
 const dismissedPasswordBanner = ref(false);
 
@@ -196,11 +240,15 @@ onMounted(async () => {
   initTheme();
   headerMounted.value = true;
   try {
-    const res = await fetch("/api/me");
-    if (res.ok) {
-      const data = await res.json();
+    const [meRes, statsRes] = await Promise.all([fetch("/api/me"), fetch("/api/stats")]);
+    if (meRes.ok) {
+      const data = await meRes.json();
       if (data?.user?.email) currentUserEmail.value = data.user.email;
       mustChangePassword.value = Boolean(data?.user?.mustChangePassword);
+    }
+    if (statsRes.ok) {
+      const stats = await statsRes.json();
+      if (stats?.s3Port) s3Port.value = Number(stats.s3Port);
     }
   } catch {
     // Ignore transient network errors
@@ -211,6 +259,7 @@ const navItems = [
   { label: "Ringkasan", path: "/dashboard", icon: "dashboard" },
   { label: "Buckets & File", path: "/buckets", icon: "folder" },
   { label: "Google Drive Pool", path: "/accounts", icon: "database" },
+  { label: "Layer 2 S3 Pool", path: "/layer2", icon: "layers" },
   { label: "S3 Access Keys", path: "/keys", icon: "key" },
   { label: "Log Aktivitas", path: "/logs", icon: "terminal" },
   { label: "Pengaturan", path: "/settings", icon: "sliders" },
@@ -222,6 +271,7 @@ const currentTitle = computed(() => {
   if (p === "/buckets") return "Buckets";
   if (p.startsWith("/buckets/")) return "File Manager";
   if (p === "/accounts") return "Google Drive Pool";
+  if (p === "/layer2") return "Layer 2 S3 Pool";
   if (p === "/keys") return "S3 Access Keys";
   if (p === "/logs") return "Log Aktivitas";
   if (p === "/settings") return "Pengaturan";
@@ -229,7 +279,12 @@ const currentTitle = computed(() => {
 });
 
 async function logout() {
-  await fetch("/api/auth/logout", { method: "POST" });
-  router.push("/login");
+  try {
+    await fetch("/api/auth/logout", { method: "POST" });
+  } catch {
+    // Tetap arahkan ke halaman login jika jaringan gagal
+  } finally {
+    router.push("/login");
+  }
 }
 </script>

@@ -40,7 +40,7 @@
         </button>
         <button
           @click="createFolder"
-          :disabled="isSubmitting || !folderName.trim()"
+          :disabled="isSubmitting || !cleanFolderName"
           class="px-4 py-1.5 text-xs font-semibold bg-neutral-900 text-white dark:bg-white dark:text-neutral-950 rounded-lg shadow-2xs hover:scale-[1.02] active:scale-[0.98] transition-all disabled:opacity-50"
         >
           {{ isSubmitting ? "Membuat..." : "Buat" }}
@@ -51,7 +51,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from "vue";
+import { ref, computed } from "vue";
 import { useToast } from "../composables/useToast";
 
 const props = defineProps<{
@@ -67,10 +67,11 @@ const emit = defineEmits<{
 const toast = useToast();
 const folderName = ref("");
 const isSubmitting = ref(false);
+const cleanFolderName = computed(() => folderName.value.trim().replace(/^\/+|\/+$/g, ""));
 
 async function createFolder() {
-  const clean = folderName.value.trim();
-  if (!clean) return;
+  const clean = cleanFolderName.value;
+  if (!clean || isSubmitting.value) return;
 
   isSubmitting.value = true;
   try {

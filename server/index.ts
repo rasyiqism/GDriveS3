@@ -4,7 +4,7 @@ import { loadConfig } from "./core/config";
 import { TokenCipher } from "./core/crypto";
 import { logger, createHttpLogger } from "./core/logger";
 import { getS3CorsConfig } from "./core/corsConfig";
-import { getLocalFallbackConfig } from "./core/fallbackConfig";
+import { getLayer2Config } from "./core/layer2Config";
 import { initDatabase } from "./db/client";
 import * as schema from "./db/schema";
 import { GoogleOAuth } from "./drive/oauth";
@@ -70,6 +70,9 @@ async function main() {
 
       if (isAllowed) {
         set.headers["Access-Control-Allow-Origin"] = allowAll ? "*" : (origin || "*");
+        if (!allowAll && origin) {
+          set.headers["Vary"] = "Origin";
+        }
         set.headers["Access-Control-Allow-Methods"] = corsCfg.allowedMethods.join(", ");
         set.headers["Access-Control-Allow-Headers"] = corsCfg.allowedHeaders.join(", ");
         set.headers["Access-Control-Max-Age"] = String(corsCfg.maxAgeSeconds);
@@ -103,7 +106,12 @@ async function main() {
   // Serve static dist panel jika ada
   const panelDist = resolve(import.meta.dir, "../panel/dist");
   if (existsSync(panelDist)) {
-    panelApp.get("*", async ({ params }) => {
+    panelApp.get("*", async ({ params, request, set }) => {
+      const pathname = new URL(request.url).pathname;
+      if (pathname === "/api" || pathname.startsWith("/api/")) {
+        set.status = 404;
+        return { error: "Not Found" };
+      }
       const subpath = params["*"];
       if (subpath) {
         const targetPath = resolve(panelDist, subpath);
@@ -143,11 +151,11 @@ async function main() {
       if (retried.succeeded > 0) {
         logger.info("sweeper", `Menghapus ulang ${retried.succeeded} file tertunda dari Google Drive`);
       }
-      const fallbackCfg = getLocalFallbackConfig(db);
-      if (fallbackCfg.autoSyncToDrive) {
-        const synced = await s3Engine.syncLocalFallbackToDrive();
+      const layer2Cfg = getLayer2Config(db);
+      if (layer2Cfg.autoSyncToDrive) {
+        const synced = await s3Engine.syncLayer2ToDrive();
         if (synced.migrated > 0) {
-          logger.info("sweeper", `Memigrasikan ${synced.migrated} objek fallback VPS ke Google Drive`);
+          logger.info("sweeper", `Memigrasikan ${synced.migrated} objek S3 Layer 2 ke Google Drive`);
         }
       }
     } catch (err) {
@@ -156,12 +164,16 @@ async function main() {
   }, 60 * 60 * 1000);
 
   // Graceful shutdown
-  const shutdown = () => {
+  const shutdown = async () => {
     console.log("");
     logger.info("system", "Mematikan server GDriveS3...");
     clearInterval(sweeper);
-    s3App.stop();
-    panelApp.stop();
+    await Promise.allSettled([s3App.stop(), panelApp.stop()]);
+    try {
+      sqlite.close();
+    } catch {
+      // Abaikan jika sudah tertutup
+    }
     process.exit(0);
   };
 

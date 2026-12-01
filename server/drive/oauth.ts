@@ -85,11 +85,19 @@ export class GoogleOAuth {
         throw new Error(`Google token refresh gagal: ${await res.text()}`);
       }
 
-      const data = (await res.json()) as { access_token: string; expires_in?: number };
+      const data = (await res.json()) as { access_token?: string; expires_in?: number };
+      if (typeof data.access_token !== "string" || !data.access_token) {
+        this.tokenCache.delete(cacheKey);
+        throw new Error("Google token refresh gagal: access_token tidak ditemukan");
+      }
+      const now = Date.now();
+      for (const [k, v] of this.tokenCache.entries()) {
+        if (v.expiresAt <= now) this.tokenCache.delete(k);
+      }
       const ttlMs = Math.max(60, Number(data.expires_in || 3600)) * 1000;
       this.tokenCache.set(cacheKey, {
         token: data.access_token,
-        expiresAt: Date.now() + ttlMs,
+        expiresAt: now + ttlMs,
       });
       return data.access_token;
     })();

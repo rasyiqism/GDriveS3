@@ -214,16 +214,24 @@ async function loadLogs() {
     if (res.ok) {
       logs.value = await res.json();
     }
+  } catch {
+    // Hindari unhandled rejection saat polling auto-refresh
   } finally {
     loading.value = false;
   }
 }
 
 async function clearAllLogs() {
-  const res = await fetch("/api/logs", { method: "DELETE" });
-  if (res.ok) {
-    logs.value = [];
-    toast.success("Log aktivitas dibersihkan");
+  try {
+    const res = await fetch("/api/logs", { method: "DELETE" });
+    if (res.ok) {
+      logs.value = [];
+      toast.success("Log aktivitas dibersihkan");
+    } else {
+      toast.error("Gagal membersihkan log aktivitas");
+    }
+  } catch {
+    toast.error("Kesalahan jaringan saat membersihkan log");
   }
 }
 

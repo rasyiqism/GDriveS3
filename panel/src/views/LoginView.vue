@@ -45,10 +45,6 @@
           {{ loading ? "Memproses..." : "Masuk" }}
         </button>
       </form>
-
-      <div class="pt-2 border-t border-subtle text-center text-[11px] text-muted font-mono">
-        Default: admin@gdrives3.local / change-me-now
-      </div>
     </div>
   </div>
 </template>
@@ -61,8 +57,8 @@ import { useToast } from "../composables/useToast";
 const router = useRouter();
 const toast = useToast();
 
-const email = ref("admin@gdrives3.local");
-const password = ref("change-me-now");
+const email = ref("");
+const password = ref("");
 const loading = ref(false);
 const errorMessage = ref("");
 

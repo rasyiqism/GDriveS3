@@ -86,16 +86,25 @@ export function resolveS3Endpoint(
   if (configured) return configured;
 
   const port = s3Port || Number(process.env.GDRIVES3_S3_PORT || process.env.G3_S3_PORT || 9000);
-  const proto = request.headers.get("x-forwarded-proto") || new URL(request.url).protocol.replace(":", "") || "http";
-  const rawHost = request.headers.get("x-forwarded-host") || request.headers.get("host") || "";
+  const rawProtoHeader = (request.headers.get("x-forwarded-proto") || "").split(",")[0].trim().toLowerCase();
+  const reqProto = new URL(request.url).protocol.replace(":", "").toLowerCase();
+  const proto =
+    rawProtoHeader === "https" || rawProtoHeader === "http"
+      ? rawProtoHeader
+      : reqProto === "https" || reqProto === "http"
+        ? reqProto
+        : "http";
+  const rawHostHeader = (request.headers.get("x-forwarded-host") || request.headers.get("host") || "")
+    .split(",")[0]
+    .trim();
 
   let hostname = "localhost";
-  if (rawHost) {
-    if (rawHost.startsWith("[")) {
-      const endIdx = rawHost.indexOf("]");
-      hostname = endIdx >= 0 ? rawHost.slice(0, endIdx + 1) : rawHost;
+  if (rawHostHeader) {
+    if (rawHostHeader.startsWith("[")) {
+      const endIdx = rawHostHeader.indexOf("]");
+      hostname = endIdx >= 0 ? rawHostHeader.slice(0, endIdx + 1) : rawHostHeader;
     } else {
-      hostname = rawHost.split(":")[0] || "localhost";
+      hostname = rawHostHeader.split(":")[0] || "localhost";
     }
   } else {
     const envHost = process.env.GDRIVES3_HOST || process.env.G3_HOST;
@@ -105,5 +114,6 @@ export function resolveS3Endpoint(
   }
 
   if (hostname === "0.0.0.0") hostname = "localhost";
-  return `${proto}://${hostname}:${port}`;
+  const isStandardPort = (proto === "http" && port === 80) || (proto === "https" && port === 443);
+  return isStandardPort ? `${proto}://${hostname}` : `${proto}://${hostname}:${port}`;
 }

@@ -35,7 +35,10 @@
           v-else-if="isText"
           class="w-full text-xs font-mono p-4 bg-neutral-950 text-neutral-200 rounded-xl overflow-auto max-h-[50vh] whitespace-pre-wrap select-all leading-relaxed"
         >
-          {{ textContent || "Memuat konten..." }}
+          <span v-if="loadingText" class="text-muted">Memuat konten...</span>
+          <span v-else-if="textError" class="text-rose-400">{{ textError }}</span>
+          <span v-else-if="textContent === ''" class="text-muted italic">(File kosong - 0 byte)</span>
+          <template v-else>{{ textContent }}</template>
         </div>
 
         <!-- Generic preview fallback -->
@@ -95,6 +98,8 @@ defineEmits<{
 }>();
 
 const textContent = ref("");
+const loadingText = ref(false);
+const textError = ref("");
 
 const downloadUrl = computed(() => {
   return `/api/buckets/${props.bucketId}/download?key=${encodeURIComponent(props.item.key)}`;
@@ -113,15 +118,28 @@ const isText = computed(() => {
 });
 
 onMounted(async () => {
-  if (isText.value && props.item.size < 500000) {
-    try {
-      const res = await fetch(downloadUrl.value);
-      if (res.ok) {
-        textContent.value = await res.text();
-      }
-    } catch {
-      textContent.value = "Gagal memuat pratinjau teks";
+  if (!isText.value) return;
+  if ((props.item.size || 0) === 0) {
+    textContent.value = "";
+    return;
+  }
+  if (props.item.size >= 500000) {
+    textError.value = "File terlalu besar untuk pratinjau teks (> 500 KB). Silakan unduh file.";
+    return;
+  }
+
+  loadingText.value = true;
+  try {
+    const res = await fetch(downloadUrl.value);
+    if (res.ok) {
+      textContent.value = await res.text();
+    } else {
+      textError.value = `Gagal memuat pratinjau teks (HTTP ${res.status})`;
     }
+  } catch {
+    textError.value = "Gagal memuat pratinjau teks (kesalahan jaringan)";
+  } finally {
+    loadingText.value = false;
   }
 });
 </script>

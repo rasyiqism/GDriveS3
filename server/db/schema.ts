@@ -117,3 +117,22 @@ export const systemSettings = sqliteTable("system_settings", {
   key: text("key").primaryKey(),
   value: text("value").notNull(),
 });
+
+export const externalS3Providers = sqliteTable("external_s3_providers", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  endpoint: text("endpoint").notNull(),
+  region: text("region").notNull().default("auto"),
+  bucket: text("bucket").notNull(),
+  prefix: text("prefix").notNull().default("gdrives3/"),
+  accessKeyId: text("access_key_id").notNull(),
+  secretAccessKey: text("secret_access_key").notNull(), // Encrypted AES-256-GCM
+  forcePathStyle: integer("force_path_style").notNull().default(1),
+  storageLimit: integer("storage_limit").notNull().default(0), // Bytes (0 = unlimited)
+  storageUsage: integer("storage_usage").notNull().default(0), // Bytes
+  priority: integer("priority").notNull().default(1),
+  status: text("status").notNull().default("active"), // "active" | "disabled" | "error"
+  lastError: text("last_error"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});

@@ -49,7 +49,9 @@ async function signRequest(
   for (const [k, v] of url.searchParams.entries()) {
     queryParams.push([encodeRfc3986(k), encodeRfc3986(v)]);
   }
-  queryParams.sort(([a], [b]) => a.localeCompare(b));
+  queryParams.sort(([ak, av], [bk, bv]) =>
+    ak < bk ? -1 : ak > bk ? 1 : av < bv ? -1 : av > bv ? 1 : 0
+  );
   const canonicalQuery = queryParams.map(([k, v]) => `${k}=${v}`).join("&");
 
   const canonicalPath = url.pathname
@@ -109,9 +111,11 @@ describe("S3 Router & Engine Integration", () => {
   const accessKeyId = "GDS3INTEGRATIONKEY0001";
   const secretKey = "integration-secret-key-xyz-123";
   const driveFiles = new Map<string, Uint8Array>();
+  const layer2Objects = new Map<string, Uint8Array>();
   let fileSeq = 1;
   let failDeletes = false;
   let failUploads = false;
+  let failLayer2Primary = false;
   let return429Once = false;
   const originalFetch = globalThis.fetch;
 
@@ -289,6 +293,62 @@ describe("S3 Router & Engine Integration", () => {
           status: 200,
           headers: { "Content-Length": String(data.length) },
         });
+      }
+
+      if (url.startsWith("https://mock-r2.local/") || url.startsWith("https://mock-b2.local/")) {
+        const parsed = new URL(url);
+        const isPrimary = parsed.hostname === "mock-r2.local";
+        if (isPrimary && failLayer2Primary) {
+          return new Response("R2 Unavailable", { status: 500 });
+        }
+        const keyPath = `${parsed.hostname}${parsed.pathname}`;
+        if (init?.method === "HEAD") {
+          return new Response("", { status: 200 });
+        }
+        if (init?.method === "DELETE") {
+          layer2Objects.delete(keyPath);
+          return new Response("", { status: 204 });
+        }
+        if (init?.method === "PUT") {
+          const h = new Headers(init.headers);
+          const copySrc = h.get("x-amz-copy-source");
+          if (copySrc) {
+            const srcKey = `${parsed.hostname}${copySrc}`;
+            const srcData = layer2Objects.get(srcKey) || new Uint8Array(0);
+            layer2Objects.set(keyPath, new Uint8Array(srcData));
+            return new Response("<CopyObjectResult></CopyObjectResult>", { status: 200 });
+          }
+          const buf = init.body
+            ? new Uint8Array(await new Response(init.body as BodyInit).arrayBuffer())
+            : new Uint8Array(0);
+          layer2Objects.set(keyPath, buf);
+          return new Response("", { status: 200 });
+        }
+        if (init?.method === "GET") {
+          const data = layer2Objects.get(keyPath);
+          if (!data) return new Response("Not Found", { status: 404 });
+          const h = new Headers(init.headers);
+          const range = h.get("range");
+          if (range) {
+            const m = range.match(/^bytes=(\d+)-(\d+)$/);
+            if (m) {
+              const s = Number(m[1]);
+              const e = Math.min(Number(m[2]), data.length - 1);
+              const slice = data.slice(s, e + 1);
+              return new Response(slice, {
+                status: 206,
+                headers: {
+                  "Content-Range": `bytes ${s}-${e}/${data.length}`,
+                  "Content-Length": String(slice.length),
+                },
+              });
+            }
+          }
+          return new Response(data, {
+            status: 200,
+            headers: { "Content-Length": String(data.length) },
+          });
+        }
       }
 
       return originalFetch(input, init);
@@ -578,131 +638,278 @@ describe("S3 Router & Engine Integration", () => {
     expect(headerStr).toBe("SQLite format 3");
   });
 
-  it("should fallback to VPS local storage when Drive upload fails and migrate back to Drive on sync", async () => {
-    // 1. Force Google Drive upload failures
-    failUploads = true;
-    const putReq = await signRequest(
-      "PUT",
-      "http://localhost:9000/test-bucket/fallback.txt",
-      accessKeyId,
-      secretKey,
-      "vps-fallback-payload",
-      { "Content-Type": "text/plain" }
+  it("should failover to External S3 Layer 2 pool when Drive upload fails and migrate back to Drive on sync", async () => {
+    // 1. Register 2 External S3 Layer 2 providers (Priority 1 = R2, Priority 2 = B2)
+    const addP1 = await apiRouter.handle(
+      new Request("http://localhost:8787/api/layer2/providers", {
+        method: "POST",
+        headers: { Cookie: sessionCookie, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Cloudflare R2",
+          endpoint: "https://mock-r2.local",
+          region: "auto",
+          bucket: "r2-bucket",
+          prefix: "l2/",
+          accessKeyId: "R2KEY",
+          secretAccessKey: "R2SECRET",
+          priority: 1,
+          storageLimit: 100_000_000,
+        }),
+      })
     );
-    const putRes = await s3Router.handle(putReq);
-    expect(putRes.status).toBe(200);
+    expect(addP1.status).toBe(200);
+    const p1 = (await addP1.json()) as { id: string };
 
-    // 2. Read full object and byte-range directly from VPS fallback disk
-    const getReq = await signRequest(
-      "GET",
-      "http://localhost:9000/test-bucket/fallback.txt",
-      accessKeyId,
-      secretKey
+    const addP2 = await apiRouter.handle(
+      new Request("http://localhost:8787/api/layer2/providers", {
+        method: "POST",
+        headers: { Cookie: sessionCookie, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Backblaze B2",
+          endpoint: "https://mock-b2.local",
+          region: "us-west-004",
+          bucket: "b2-bucket",
+          prefix: "l2/",
+          accessKeyId: "B2KEY",
+          secretAccessKey: "B2SECRET",
+          priority: 2,
+          storageLimit: 100_000_000,
+        }),
+      })
     );
-    const getRes = await s3Router.handle(getReq);
-    expect(getRes.status).toBe(200);
-    expect(await getRes.text()).toBe("vps-fallback-payload");
+    expect(addP2.status).toBe(200);
 
-    const rangeReq = await signRequest(
-      "GET",
-      "http://localhost:9000/test-bucket/fallback.txt",
-      accessKeyId,
-      secretKey,
-      "",
-      { Range: "bytes=0-3" }
-    );
-    const rangeRes = await s3Router.handle(rangeReq);
-    expect(rangeRes.status).toBe(206);
-    expect(await rangeRes.text()).toBe("vps-");
-
-    // 3. CopyObject while Drive is down also writes copy to VPS fallback
-    const copyReq = await signRequest(
-      "PUT",
-      "http://localhost:9000/test-bucket/fallback-copy.txt",
-      accessKeyId,
-      secretKey,
-      "",
-      { "x-amz-copy-source": "/test-bucket/fallback.txt" }
-    );
-    const copyRes = await s3Router.handle(copyReq);
-    expect(copyRes.status).toBe(200);
-
-    // 4. Inspect fallback stats via panel API
-    const fbRes = await apiRouter.handle(
-      new Request("http://localhost:8787/api/storage/fallback", {
+    // Test connection endpoint
+    const testRes = await apiRouter.handle(
+      new Request(`http://localhost:8787/api/layer2/providers/${p1.id}/test`, {
+        method: "POST",
         headers: { Cookie: sessionCookie },
       })
     );
-    expect(fbRes.status).toBe(200);
-    const fbData = (await fbRes.json()) as {
-      stats: { objectsCount: number; totalBytes: number };
-    };
-    expect(fbData.stats.objectsCount).toBe(2);
-    expect(fbData.stats.totalBytes).toBe(40);
+    expect(testRes.status).toBe(200);
 
-    // 5. Disabling fallback causes Drive failures to return 500
-    const disableRes = await apiRouter.handle(
-      new Request("http://localhost:8787/api/settings/fallback", {
-        method: "PUT",
-        headers: { Cookie: sessionCookie, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          enabled: false,
-          maxMb: 0,
-          autoSyncToDrive: true,
-          notifyOnFallback: true,
-        }),
+    // 2. Force Google Drive upload failures -> uploads to Layer 2 Provider #1 (R2)
+    failUploads = true;
+    const putRes = await s3Router.handle(
+      await signRequest(
+        "PUT",
+        "http://localhost:9000/test-bucket/layer2.txt",
+        accessKeyId,
+        secretKey,
+        "external-s3-layer2-payload",
+        { "Content-Type": "text/plain" }
+      )
+    );
+    expect(putRes.status).toBe(200);
+
+    // Also test multi-provider Layer 2 failover when Provider #1 fails -> falls over to Provider #2 (B2)
+    failLayer2Primary = true;
+    const putRes2 = await s3Router.handle(
+      await signRequest(
+        "PUT",
+        "http://localhost:9000/test-bucket/layer2-b2.txt",
+        accessKeyId,
+        secretKey,
+        "b2-failover-ok",
+        { "Content-Type": "text/plain" }
+      )
+    );
+    expect(putRes2.status).toBe(200);
+    failLayer2Primary = false;
+
+    // 3. Read full object and byte-range directly from Layer 2 S3
+    const getRes = await s3Router.handle(
+      await signRequest("GET", "http://localhost:9000/test-bucket/layer2.txt", accessKeyId, secretKey)
+    );
+    expect(getRes.status).toBe(200);
+    expect(await getRes.text()).toBe("external-s3-layer2-payload");
+
+    const rangeRes = await s3Router.handle(
+      await signRequest("GET", "http://localhost:9000/test-bucket/layer2.txt", accessKeyId, secretKey, "", {
+        Range: "bytes=0-7",
       })
     );
-    expect(disableRes.status).toBe(200);
+    expect(rangeRes.status).toBe(206);
+    expect(await rangeRes.text()).toBe("external");
 
-    const rejectedReq = await signRequest(
-      "PUT",
-      "http://localhost:9000/test-bucket/rejected.txt",
-      accessKeyId,
-      secretKey,
-      "should-fail",
-      { "Content-Type": "text/plain" }
+    // 4. CopyObject on Layer 2 S3
+    const copyRes = await s3Router.handle(
+      await signRequest("PUT", "http://localhost:9000/test-bucket/layer2-copy.txt", accessKeyId, secretKey, "", {
+        "x-amz-copy-source": "/test-bucket/layer2.txt",
+      })
     );
-    const rejectedRes = await s3Router.handle(rejectedReq);
-    expect(rejectedRes.status).toBe(500);
+    expect(copyRes.status).toBe(200);
 
-    // Re-enable fallback and recover Drive
+    // 5. Inspect Layer 2 stats & verify 409 delete protection while provider holds objects
+    const statusRes = await apiRouter.handle(
+      new Request("http://localhost:8787/api/layer2/status", {
+        headers: { Cookie: sessionCookie },
+      })
+    );
+    expect(statusRes.status).toBe(200);
+    const statusData = (await statusRes.json()) as {
+      stats: { objectsCount: number; totalBytes: number; activeProvidersCount: number };
+    };
+    expect(statusData.stats.objectsCount).toBe(3);
+    expect(statusData.stats.activeProvidersCount).toBe(2);
+
+    const blockedDel = await apiRouter.handle(
+      new Request(`http://localhost:8787/api/layer2/providers/${p1.id}`, {
+        method: "DELETE",
+        headers: { Cookie: sessionCookie },
+      })
+    );
+    expect(blockedDel.status).toBe(409);
+
+    // 6. Disabling Layer 2 causes Drive failures to return 500
     await apiRouter.handle(
-      new Request("http://localhost:8787/api/settings/fallback", {
+      new Request("http://localhost:8787/api/settings/layer2", {
         method: "PUT",
         headers: { Cookie: sessionCookie, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          enabled: true,
-          maxMb: 0,
-          autoSyncToDrive: true,
-          notifyOnFallback: true,
-        }),
+        body: JSON.stringify({ enabled: false, autoSyncToDrive: true, notifyOnFallback: true }),
+      })
+    );
+    const rejectedRes = await s3Router.handle(
+      await signRequest("PUT", "http://localhost:9000/test-bucket/rejected.txt", accessKeyId, secretKey, "fail")
+    );
+    expect(rejectedRes.status).toBe(500);
+
+    // Re-enable Layer 2 and recover Drive
+    await apiRouter.handle(
+      new Request("http://localhost:8787/api/settings/layer2", {
+        method: "PUT",
+        headers: { Cookie: sessionCookie, "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: true, autoSyncToDrive: true, notifyOnFallback: true }),
       })
     );
     failUploads = false;
 
-    // 6. Sync VPS fallback objects back to Google Drive
+    // 7. Sync Layer 2 objects back to Google Drive
     const syncRes = await apiRouter.handle(
-      new Request("http://localhost:8787/api/storage/fallback/sync", {
+      new Request("http://localhost:8787/api/layer2/sync", {
         method: "POST",
         headers: { Cookie: sessionCookie },
       })
     );
     expect(syncRes.status).toBe(200);
     const syncData = (await syncRes.json()) as { migrated: number; failed: number; remaining: number };
-    expect(syncData.migrated).toBe(2);
+    expect(syncData.migrated).toBe(3);
     expect(syncData.failed).toBe(0);
     expect(syncData.remaining).toBe(0);
 
-    // 7. Verify object is now readable from Google Drive
-    const afterSyncReq = await signRequest(
-      "GET",
-      "http://localhost:9000/test-bucket/fallback.txt",
-      accessKeyId,
-      secretKey
+    // 8. Verify objects are now readable from Google Drive & R2 provider can be deleted cleanly
+    const afterSyncRes = await s3Router.handle(
+      await signRequest("GET", "http://localhost:9000/test-bucket/layer2.txt", accessKeyId, secretKey)
     );
-    const afterSyncRes = await s3Router.handle(afterSyncReq);
     expect(afterSyncRes.status).toBe(200);
-    expect(await afterSyncRes.text()).toBe("vps-fallback-payload");
+    expect(await afterSyncRes.text()).toBe("external-s3-layer2-payload");
+
+    const okDelProvider = await apiRouter.handle(
+      new Request(`http://localhost:8787/api/layer2/providers/${p1.id}`, {
+        method: "DELETE",
+        headers: { Cookie: sessionCookie },
+      })
+    );
+    expect(okDelProvider.status).toBe(200);
+  });
+
+  it("should support 0-byte PUT, x-amz-meta-* headers, accurate overwrite usage, and multipart IDOR protection", async () => {
+    // 1. 0-byte object PUT (folder marker) & GET/HEAD
+    const emptyPut = await signRequest("PUT", "http://localhost:9000/test-bucket/empty-dir/", accessKeyId, secretKey, "");
+    expect((await s3Router.handle(emptyPut)).status).toBe(200);
+
+    // 2. Custom x-amz-meta-* headers persisted & returned on HEAD and GET
+    const metaPut = await signRequest(
+      "PUT",
+      "http://localhost:9000/test-bucket/meta.txt",
+      accessKeyId,
+      secretKey,
+      "1234567890",
+      { "x-amz-meta-author": "rasyiqi", "x-amz-meta-env": "prod" }
+    );
+    expect((await s3Router.handle(metaPut)).status).toBe(200);
+
+    const headRes = await s3Router.handle(
+      await signRequest("HEAD", "http://localhost:9000/test-bucket/meta.txt", accessKeyId, secretKey)
+    );
+    expect(headRes.status).toBe(200);
+    expect(headRes.headers.get("x-amz-meta-author")).toBe("rasyiqi");
+    expect(headRes.headers.get("x-amz-meta-env")).toBe("prod");
+
+    const getRes = await s3Router.handle(
+      await signRequest("GET", "http://localhost:9000/test-bucket/meta.txt", accessKeyId, secretKey)
+    );
+    expect(getRes.status).toBe(200);
+    expect(getRes.headers.get("x-amz-meta-author")).toBe("rasyiqi");
+
+    // 3. Overwrite object should decrement old usage rather than inflating account storageUsage
+    const statsBefore = await (
+      await apiRouter.handle(new Request("http://localhost:8787/api/stats", { headers: { Cookie: sessionCookie } }))
+    ).json() as { totalStorageUsage: number };
+
+    const overwritePut = await signRequest(
+      "PUT",
+      "http://localhost:9000/test-bucket/meta.txt",
+      accessKeyId,
+      secretKey,
+      "abcd"
+    );
+    expect((await s3Router.handle(overwritePut)).status).toBe(200);
+
+    const statsAfter = await (
+      await apiRouter.handle(new Request("http://localhost:8787/api/stats", { headers: { Cookie: sessionCookie } }))
+    ).json() as { totalStorageUsage: number };
+    expect(statsAfter.totalStorageUsage).toBe(statsBefore.totalStorageUsage - 10 + 4);
+
+    // 4. Reject invalid partNumber & cross-bucket multipart completion (IDOR)
+    const initRes = await s3Router.handle(
+      await signRequest("POST", "http://localhost:9000/test-bucket/idor.bin?uploads", accessKeyId, secretKey)
+    );
+    const uploadId = (await initRes.text()).match(/<UploadId>([^<]+)<\/UploadId>/)![1];
+
+    const badPart = await s3Router.handle(
+      await signRequest(
+        "PUT",
+        `http://localhost:9000/test-bucket/idor.bin?uploadId=${uploadId}&partNumber=0`,
+        accessKeyId,
+        secretKey,
+        "bad"
+      )
+    );
+    expect(badPart.status).toBe(400);
+
+    await s3Router.handle(
+      await signRequest(
+        "PUT",
+        `http://localhost:9000/test-bucket/idor.bin?uploadId=${uploadId}&partNumber=1`,
+        accessKeyId,
+        secretKey,
+        "good"
+      )
+    );
+
+    const crossBucketComplete = await s3Router.handle(
+      await signRequest(
+        "POST",
+        `http://localhost:9000/other-bucket/hijacked.bin?uploadId=${uploadId}`,
+        accessKeyId,
+        secretKey
+      )
+    );
+    expect(crossBucketComplete.status).toBe(404);
+
+    // 5. Quiet multi-object delete omits <Deleted> elements
+    const quietDel = await s3Router.handle(
+      await signRequest(
+        "POST",
+        "http://localhost:9000/test-bucket?delete",
+        accessKeyId,
+        secretKey,
+        `<Delete><Quiet>true</Quiet><Object><Key>meta.txt</Key></Object></Delete>`
+      )
+    );
+    expect(quietDel.status).toBe(200);
+    const quietXml = await quietDel.text();
+    expect(quietXml).not.toContain("<Deleted>");
   });
 });

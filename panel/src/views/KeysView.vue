@@ -236,9 +236,10 @@
           </button>
           <button
             @click="createKey"
-            class="px-4 py-1.5 text-xs font-semibold bg-neutral-900 text-white dark:bg-white dark:text-neutral-950 rounded-lg shadow-2xs hover:scale-[1.02] active:scale-[0.98] transition-all"
+            :disabled="isSubmitting"
+            class="px-4 py-1.5 text-xs font-semibold bg-neutral-900 text-white dark:bg-white dark:text-neutral-950 rounded-lg shadow-2xs hover:scale-[1.02] active:scale-[0.98] transition-all disabled:opacity-50"
           >
-            Buat
+            {{ isSubmitting ? "Membuat..." : "Buat" }}
           </button>
         </div>
       </div>
@@ -250,68 +251,96 @@
 import { ref, onMounted } from "vue";
 import AppIcon from "../components/AppIcon.vue";
 import { useToast } from "../composables/useToast";
+import { copyToClipboard } from "../lib/clipboard";
 
 const toast = useToast();
 const keys = ref<any[]>([]);
 const bucketOptions = ref<string[]>([]);
 const showCreateModal = ref(false);
+const isSubmitting = ref(false);
 const newKeyLabel = ref("");
 const newKeyPermissions = ref<"read_write" | "read_only">("read_write");
 const newKeyAllowedBuckets = ref<string[]>([]);
 const createdSecret = ref<{ accessKeyId: string; secretKey: string } | null>(null);
 
 async function loadKeys() {
-  const [kRes, bRes] = await Promise.all([fetch("/api/keys"), fetch("/api/buckets")]);
-  if (kRes.ok) keys.value = await kRes.json();
-  if (bRes.ok) {
-    const bList = await bRes.json();
-    bucketOptions.value = bList.map((b: any) => b.name);
+  try {
+    const [kRes, bRes] = await Promise.all([fetch("/api/keys"), fetch("/api/buckets")]);
+    if (kRes.ok) keys.value = await kRes.json();
+    if (bRes.ok) {
+      const bList = await bRes.json();
+      bucketOptions.value = bList.map((b: any) => b.name);
+    }
+  } catch {
+    toast.error("Gagal memuat daftar Access Key");
   }
 }
 
-function copyKey(val: string) {
-  navigator.clipboard.writeText(val);
-  toast.success("Access Key ID disalin ke clipboard");
+async function copyKey(val: string) {
+  const ok = await copyToClipboard(val);
+  if (ok) {
+    toast.success("Access Key ID disalin ke clipboard");
+  } else {
+    toast.error("Gagal menyalin Access Key ID");
+  }
 }
 
-function copySecret(val: string) {
-  navigator.clipboard.writeText(val);
-  toast.success("Secret Access Key disalin ke clipboard");
+async function copySecret(val: string) {
+  const ok = await copyToClipboard(val);
+  if (ok) {
+    toast.success("Secret Access Key disalin ke clipboard");
+  } else {
+    toast.error("Gagal menyalin Secret Access Key");
+  }
 }
 
 async function createKey() {
-  const res = await fetch("/api/keys", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      label: newKeyLabel.value || "Default Key",
-      permissions: newKeyPermissions.value,
-      allowedBuckets: newKeyAllowedBuckets.value.length > 0 ? newKeyAllowedBuckets.value : null,
-    }),
-  });
+  if (isSubmitting.value) return;
+  isSubmitting.value = true;
+  try {
+    const res = await fetch("/api/keys", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        label: newKeyLabel.value || "Default Key",
+        permissions: newKeyPermissions.value,
+        allowedBuckets: newKeyAllowedBuckets.value.length > 0 ? newKeyAllowedBuckets.value : null,
+      }),
+    });
 
-  if (res.ok) {
-    const data = await res.json();
-    createdSecret.value = {
-      accessKeyId: data.accessKeyId,
-      secretKey: data.secretKey,
-    };
-    showCreateModal.value = false;
-    newKeyLabel.value = "";
-    newKeyPermissions.value = "read_write";
-    newKeyAllowedBuckets.value = [];
-    loadKeys();
-  } else {
-    toast.error("Gagal membuat Access Key");
+    if (res.ok) {
+      const data = await res.json();
+      createdSecret.value = {
+        accessKeyId: data.accessKeyId,
+        secretKey: data.secretKey,
+      };
+      showCreateModal.value = false;
+      newKeyLabel.value = "";
+      newKeyPermissions.value = "read_write";
+      newKeyAllowedBuckets.value = [];
+      loadKeys();
+    } else {
+      toast.error("Gagal membuat Access Key");
+    }
+  } catch {
+    toast.error("Kesalahan jaringan saat membuat Access Key");
+  } finally {
+    isSubmitting.value = false;
   }
 }
 
 async function deleteKey(id: string, accessKeyId: string) {
   if (!confirm(`Hapus Access Key '${accessKeyId}'? Klien yang menggunakan kunci ini tidak akan bisa mengakses S3 lagi.`)) return;
-  const res = await fetch(`/api/keys/${id}`, { method: "DELETE" });
-  if (res.ok) {
-    toast.success("Access Key berhasil dihapus");
-    loadKeys();
+  try {
+    const res = await fetch(`/api/keys/${id}`, { method: "DELETE" });
+    if (res.ok) {
+      toast.success("Access Key berhasil dihapus");
+      loadKeys();
+    } else {
+      toast.error("Gagal menghapus Access Key");
+    }
+  } catch {
+    toast.error("Kesalahan jaringan saat menghapus Access Key");
   }
 }
 

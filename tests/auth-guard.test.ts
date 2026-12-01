@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "bun:test";
+import { describe, it, expect, beforeAll, afterAll, afterEach } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -8,6 +8,7 @@ import { GoogleOAuth } from "../server/drive/oauth";
 import { Balancer } from "../server/drive/balancer";
 import { S3Engine } from "../server/s3/engine";
 import { createApiRouter } from "../server/api/routes";
+import { clearLoginRateLimits } from "../server/api/auth";
 
 describe("API Session Auth Guard", () => {
   let tempDir: string;
@@ -22,6 +23,11 @@ describe("API Session Auth Guard", () => {
     const balancer = new Balancer(db, oauth, cipher);
     const engine = new S3Engine(db, balancer, oauth, cipher);
     api = createApiRouter(db, oauth, cipher, engine);
+  });
+
+  afterEach(() => {
+    clearLoginRateLimits();
+    delete process.env.GDRIVES3_TRUST_PROXY;
   });
 
   afterAll(() => {
@@ -63,13 +69,12 @@ describe("API Session Auth Guard", () => {
     expect(keysRes.status).toBe(200);
   });
 
-  it("should rate-limit repeated failed login attempts with 429", async () => {
-    const ipHeader = { "x-forwarded-for": "203.0.113.77", "Content-Type": "application/json" };
+  it("should rate-limit repeated failed login attempts with 429 and ignore spoofed proxy headers by default", async () => {
     for (let i = 0; i < 10; i++) {
       const res = await api.handle(
         new Request("http://localhost/api/auth/login", {
           method: "POST",
-          headers: ipHeader,
+          headers: { "x-forwarded-for": `203.0.113.${i + 1}`, "Content-Type": "application/json" },
           body: JSON.stringify({ email: "admin@test.local", password: "wrong-password" }),
         })
       );
@@ -79,12 +84,101 @@ describe("API Session Auth Guard", () => {
     const blockedRes = await api.handle(
       new Request("http://localhost/api/auth/login", {
         method: "POST",
-        headers: ipHeader,
+        headers: { "x-forwarded-for": "203.0.113.250", "Content-Type": "application/json" },
         body: JSON.stringify({ email: "admin@test.local", password: "wrong-password" }),
       })
     );
     expect(blockedRes.status).toBe(429);
     expect(blockedRes.headers.get("retry-after")).toBeTruthy();
+
+    clearLoginRateLimits();
+    process.env.GDRIVES3_TRUST_PROXY = "true";
+    for (let i = 0; i < 10; i++) {
+      const res = await api.handle(
+        new Request("http://localhost/api/auth/login", {
+          method: "POST",
+          headers: { "x-forwarded-for": "203.0.113.77", "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "admin@test.local", password: "wrong-password" }),
+        })
+      );
+      expect(res.status).toBe(401);
+    }
+    const proxyBlocked = await api.handle(
+      new Request("http://localhost/api/auth/login", {
+        method: "POST",
+        headers: { "x-forwarded-for": "203.0.113.77", "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "admin@test.local", password: "wrong-password" }),
+      })
+    );
+    expect(proxyBlocked.status).toBe(429);
+  });
+
+  it("should invalidate other sessions on password change and enforce mustChangePassword on mutations", async () => {
+    const enforceDir = mkdtempSync(join(tmpdir(), "gdrives3-enforce-test-"));
+    try {
+      const { db, sqlite } = initDatabase(enforceDir, "admin@gdrives3.local", "change-me-now");
+      const cipher = await TokenCipher.init(Buffer.from(new Uint8Array(32).fill(3)).toString("base64"), enforceDir);
+      const oauth = new GoogleOAuth("", "", "");
+      const testApi = createApiRouter(db, oauth, cipher, new S3Engine(db, new Balancer(db, oauth, cipher), oauth, cipher));
+
+      const loginA = await testApi.handle(
+        new Request("http://localhost/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "admin@gdrives3.local", password: "change-me-now" }),
+        })
+      );
+      const cookieA = `gdrives3_session=${(loginA.headers.get("set-cookie") || "").match(/gdrives3_session=([^;]+)/)![1]}`;
+
+      const loginB = await testApi.handle(
+        new Request("http://localhost/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "admin@gdrives3.local", password: "change-me-now" }),
+        })
+      );
+      const cookieB = `gdrives3_session=${(loginB.headers.get("set-cookie") || "").match(/gdrives3_session=([^;]+)/)![1]}`;
+
+      // Mutating endpoint blocked while mustChangePassword === 1
+      const blockedCreate = await testApi.handle(
+        new Request("http://localhost/api/buckets", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: cookieA },
+          body: JSON.stringify({ name: "blocked-bucket" }),
+        })
+      );
+      expect(blockedCreate.status).toBe(403);
+
+      // Change password using session A
+      const chgRes = await testApi.handle(
+        new Request("http://localhost/api/auth/change-password", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: cookieA },
+          body: JSON.stringify({ currentPassword: "change-me-now", newPassword: "new-strong-password" }),
+        })
+      );
+      expect(chgRes.status).toBe(200);
+
+      // Session B must now be invalidated
+      const sessionBCheck = await testApi.handle(
+        new Request("http://localhost/api/keys", { headers: { Cookie: cookieB } })
+      );
+      expect(sessionBCheck.status).toBe(401);
+
+      // Session A can now mutate
+      const okCreate = await testApi.handle(
+        new Request("http://localhost/api/buckets", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: cookieA },
+          body: JSON.stringify({ name: "allowed-bucket" }),
+        })
+      );
+      expect(okCreate.status).toBe(200);
+
+      sqlite.close();
+    } finally {
+      rmSync(enforceDir, { recursive: true, force: true });
+    }
   });
 
   it("should sync admin email and password when env changes while preserving UI password changes if env stays unchanged", async () => {

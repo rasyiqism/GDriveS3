@@ -1,5 +1,5 @@
 import { Elysia } from "elysia";
-import { eq } from "drizzle-orm";
+import { and, eq, lt, ne } from "drizzle-orm";
 import type { AppDatabase } from "../db/client";
 import { users, sessions } from "../db/schema";
 
@@ -8,9 +8,21 @@ const LOGIN_MAX_FAILURES = 10;
 const failedLoginMap = new Map<string, { count: number; resetAt: number }>();
 
 function getClientIp(request: Request): string {
-  const xff = request.headers.get("x-forwarded-for");
-  if (xff) return xff.split(",")[0].trim() || "local";
-  return request.headers.get("x-real-ip")?.trim() || "local";
+  if (process.env.GDRIVES3_TRUST_PROXY === "true") {
+    const xff = request.headers.get("x-forwarded-for");
+    if (xff) return xff.split(",")[0].trim() || "local";
+    const xri = request.headers.get("x-real-ip")?.trim();
+    if (xri) return xri;
+  }
+  return "local";
+}
+
+function pruneExpiredLoginEntries(nowMs: number): void {
+  for (const [ip, entry] of failedLoginMap.entries()) {
+    if (entry.resetAt <= nowMs) {
+      failedLoginMap.delete(ip);
+    }
+  }
 }
 
 export function clearLoginRateLimits(): void {
@@ -24,6 +36,9 @@ export function createAuthRoutes(db: AppDatabase) {
   router.post("/auth/login", async ({ body, cookie: { gdrives3_session }, request, set }) => {
     const clientIp = getClientIp(request);
     const nowMs = Date.now();
+    if (failedLoginMap.size > 200) {
+      pruneExpiredLoginEntries(nowMs);
+    }
     const rateEntry = failedLoginMap.get(clientIp);
     if (rateEntry && rateEntry.resetAt > nowMs && rateEntry.count >= LOGIN_MAX_FAILURES) {
       const retryAfterSec = Math.max(1, Math.ceil((rateEntry.resetAt - nowMs) / 1000));
@@ -51,6 +66,10 @@ export function createAuthRoutes(db: AppDatabase) {
     }
 
     failedLoginMap.delete(clientIp);
+
+    // Bersihkan sesi kedaluwarsa di SQLite secara berkala saat login sukses
+    const nowIso = new Date().toISOString();
+    db.delete(sessions).where(lt(sessions.expiresAt, nowIso)).run();
 
     const token = crypto.randomUUID();
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
@@ -172,6 +191,11 @@ export function createAuthRoutes(db: AppDatabase) {
         updatedAt: new Date().toISOString(),
       })
       .where(eq(users.id, user.id))
+      .run();
+
+    // Cabut semua sesi lain milik user ini setelah perubahan password
+    db.delete(sessions)
+      .where(and(eq(sessions.userId, user.id), ne(sessions.token, token)))
       .run();
 
     return { success: true };

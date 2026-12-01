@@ -2,7 +2,7 @@ import { Elysia } from "elysia";
 import { eq } from "drizzle-orm";
 import type { Database } from "bun:sqlite";
 import type { AppDatabase } from "../db/client";
-import { sessions } from "../db/schema";
+import { sessions, users } from "../db/schema";
 import type { TokenCipher } from "../core/crypto";
 import type { GoogleOAuth } from "../drive/oauth";
 import type { S3Engine } from "../s3/engine";
@@ -11,6 +11,7 @@ import { createAccountsRoutes } from "./accounts";
 import { createBucketsRoutes } from "./buckets";
 import { createKeysRoutes } from "./keys";
 import { createSettingsRoutes } from "./settings";
+import { createLayer2Routes } from "./layer2";
 import { createLogsRoutes } from "./logs";
 
 const PUBLIC_API_PATHS = new Set([
@@ -43,6 +44,32 @@ export function createApiRouter(
         set.status = 401;
         return { error: "Session expired" };
       }
+
+      const user = db.select().from(users).where(eq(users.id, sess.userId)).get();
+      if (!user) {
+        set.status = 401;
+        return { error: "User not found" };
+      }
+
+      if (user.role !== "admin") {
+        set.status = 403;
+        return { error: "Forbidden" };
+      }
+
+      if (
+        Boolean(user.mustChangePassword) &&
+        process.env.GDRIVES3_ENFORCE_PASSWORD_CHANGE !== "false" &&
+        request.method !== "GET" &&
+        pathname !== "/api/auth/change-password" &&
+        pathname !== "/api/auth/logout" &&
+        pathname !== "/api/me"
+      ) {
+        set.status = 403;
+        return {
+          error: "PasswordChangeRequired",
+          message: "Silakan ubah password bawaan terlebih dahulu.",
+        };
+      }
     })
     .get("/health", () => ({ ok: true, status: "healthy" }))
     .use(createAuthRoutes(db))
@@ -50,5 +77,6 @@ export function createApiRouter(
     .use(createBucketsRoutes(db, cipher, engine, opts))
     .use(createKeysRoutes(db, cipher))
     .use(createSettingsRoutes(db, engine, opts))
+    .use(createLayer2Routes(db, cipher, engine))
     .use(createLogsRoutes());
 }

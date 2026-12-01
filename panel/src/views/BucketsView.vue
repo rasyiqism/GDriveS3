@@ -135,9 +135,10 @@
           </button>
           <button
             @click="createBucket"
-            class="px-4 py-1.5 text-xs font-semibold bg-neutral-900 text-white dark:bg-white dark:text-neutral-950 rounded-lg shadow-2xs hover:scale-[1.02] active:scale-[0.98] transition-all"
+            :disabled="isSubmitting || !newBucketName.trim()"
+            class="px-4 py-1.5 text-xs font-semibold bg-neutral-900 text-white dark:bg-white dark:text-neutral-950 rounded-lg shadow-2xs hover:scale-[1.02] active:scale-[0.98] transition-all disabled:opacity-50"
           >
-            Simpan
+            {{ isSubmitting ? "Menyimpan..." : "Simpan" }}
           </button>
         </div>
       </div>
@@ -155,40 +156,57 @@ const toast = useToast();
 const buckets = ref<any[]>([]);
 const showCreateModal = ref(false);
 const newBucketName = ref("");
+const isSubmitting = ref(false);
 
 async function loadBuckets() {
-  const res = await fetch("/api/buckets");
-  if (res.ok) buckets.value = await res.json();
+  try {
+    const res = await fetch("/api/buckets");
+    if (res.ok) buckets.value = await res.json();
+  } catch {
+    toast.error("Gagal memuat daftar bucket");
+  }
 }
 
 async function createBucket() {
-  if (!newBucketName.value) return;
-  const res = await fetch("/api/buckets", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: newBucketName.value.trim().toLowerCase() }),
-  });
+  const clean = newBucketName.value.trim().toLowerCase();
+  if (!clean || isSubmitting.value) return;
+  isSubmitting.value = true;
+  try {
+    const res = await fetch("/api/buckets", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: clean }),
+    });
 
-  if (res.ok) {
-    toast.success("Bucket berhasil dibuat");
-    showCreateModal.value = false;
-    newBucketName.value = "";
-    loadBuckets();
-  } else {
-    const err = await res.json();
-    toast.error(err.error || "Gagal membuat bucket");
+    if (res.ok) {
+      toast.success("Bucket berhasil dibuat");
+      showCreateModal.value = false;
+      newBucketName.value = "";
+      loadBuckets();
+    } else {
+      const err = await res.json().catch(() => ({}));
+      toast.error(err.error || "Gagal membuat bucket");
+    }
+  } catch {
+    toast.error("Kesalahan jaringan saat membuat bucket");
+  } finally {
+    isSubmitting.value = false;
   }
 }
 
 async function deleteBucket(id: string, name: string) {
-  if (!confirm(`Hapus bucket '${name}'? Seluruh data objek di dalamnya akan dihapus.`)) return;
-  const res = await fetch(`/api/buckets/${id}`, { method: "DELETE" });
-  if (res.ok) {
-    toast.success("Bucket berhasil dihapus");
-    loadBuckets();
-  } else {
-    const err = await res.json();
-    toast.error(err.error || "Gagal menghapus bucket");
+  if (!confirm(`Hapus bucket kosong '${name}'? Bucket yang masih berisi objek tidak dapat dihapus.`)) return;
+  try {
+    const res = await fetch(`/api/buckets/${id}`, { method: "DELETE" });
+    if (res.ok) {
+      toast.success("Bucket berhasil dihapus");
+      loadBuckets();
+    } else {
+      const err = await res.json().catch(() => ({}));
+      toast.error(err.error || "Gagal menghapus bucket");
+    }
+  } catch {
+    toast.error("Kesalahan jaringan saat menghapus bucket");
   }
 }
 

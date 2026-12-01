@@ -18,6 +18,7 @@ export function initDatabase(dataDir: string, adminEmail: string, adminPassword:
   
   // Pragmas untuk performa tinggi dan konkurensi di SQLite
   sqlite.run("PRAGMA journal_mode = WAL;");
+  sqlite.run("PRAGMA busy_timeout = 5000;");
   sqlite.run("PRAGMA synchronous = NORMAL;");
   sqlite.run("PRAGMA foreign_keys = OFF;"); // Application-level integrity per blueprint
 
@@ -129,6 +130,25 @@ export function initDatabase(dataDir: string, adminEmail: string, adminPassword:
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS external_s3_providers (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      endpoint TEXT NOT NULL,
+      region TEXT NOT NULL DEFAULT 'auto',
+      bucket TEXT NOT NULL,
+      prefix TEXT NOT NULL DEFAULT 'gdrives3/',
+      access_key_id TEXT NOT NULL,
+      secret_access_key TEXT NOT NULL,
+      force_path_style INTEGER NOT NULL DEFAULT 1,
+      storage_limit INTEGER NOT NULL DEFAULT 0,
+      storage_usage INTEGER NOT NULL DEFAULT 0,
+      priority INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'active',
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   // Migrasi kolom baru pada DB lama jika belum ada
@@ -155,6 +175,17 @@ export function initDatabase(dataDir: string, adminEmail: string, adminPassword:
     sqlite.run("DROP INDEX IF EXISTS idx_objects_bucket_key;");
   }
   sqlite.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_objects_bucket_key ON objects(bucket_id, object_key);");
+
+  // Deduplikasi part duplikat jika ada sebelum menegakkan UNIQUE INDEX pada (upload_id, part_number)
+  sqlite.run(`
+    DELETE FROM multipart_parts
+    WHERE rowid NOT IN (
+      SELECT MAX(rowid) FROM multipart_parts GROUP BY upload_id, part_number
+    );
+  `);
+  sqlite.run(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_multipart_parts_upload_num ON multipart_parts(upload_id, part_number);"
+  );
 
   // Seed atau sinkronkan akun Admin jika env berubah
   const normalizedEmail = (adminEmail || DEFAULT_ADMIN_EMAIL).trim();

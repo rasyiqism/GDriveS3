@@ -1,11 +1,15 @@
 import { Elysia } from "elysia";
 import { eq, and, sql, asc } from "drizzle-orm";
 import type { AppDatabase } from "../db/client";
-import { buckets, objects, s3AccessKeys } from "../db/schema";
+import { buckets, multipartUploads, objects, s3AccessKeys } from "../db/schema";
 import type { S3Engine } from "../s3/engine";
 import type { TokenCipher } from "../core/crypto";
 import { resolveS3Endpoint } from "../core/config";
 import { generatePresignedUrl } from "../s3/sigv4";
+
+function sanitizeFilename(name: string): string {
+  return name.replace(/["\\\r\n;]/g, "_").trim() || "download";
+}
 
 export function createBucketsRoutes(
   db: AppDatabase,
@@ -69,6 +73,11 @@ export function createBucketsRoutes(
 
   // Delete Bucket
   router.delete("/buckets/:id", async ({ params, set }) => {
+    const bucket = db.select().from(buckets).where(eq(buckets.id, params.id)).get();
+    if (!bucket) {
+      set.status = 404;
+      return { error: "Bucket tidak ditemukan" };
+    }
     const countRow = db
       .select({ count: sql<number>`count(*)` })
       .from(objects)
@@ -78,6 +87,16 @@ export function createBucketsRoutes(
       set.status = 409;
       return { error: "Bucket tidak dapat dihapus karena masih berisi file" };
     }
+
+    const pendingUploads = db
+      .select()
+      .from(multipartUploads)
+      .where(eq(multipartUploads.bucketId, params.id))
+      .all();
+    for (const u of pendingUploads) {
+      await engine.abortMultipart(u.uploadId).catch(() => {});
+    }
+
     db.delete(buckets).where(eq(buckets.id, params.id)).run();
     return { success: true };
   });
@@ -121,14 +140,26 @@ export function createBucketsRoutes(
     }
 
     const key = (query.key as string) || "";
-    if (!key || !request.body) {
+    if (!key) {
       set.status = 400;
-      return { error: "Missing key or request body" };
+      return { error: "Missing key" };
     }
 
+    const bodyStream =
+      request.body ??
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.close();
+        },
+      });
     const contentType = request.headers.get("content-type") || "application/octet-stream";
-    const res = await engine.putObject(bucket.name, key, contentType, "{}", request.body);
-    return res;
+    try {
+      const res = await engine.putObject(bucket.name, key, contentType, "{}", bodyStream);
+      return res;
+    } catch (err: any) {
+      set.status = 500;
+      return { error: err?.message || "Gagal mengunggah file" };
+    }
   });
 
   // Browser Multipart Upload: Initiate
@@ -155,12 +186,27 @@ export function createBucketsRoutes(
       return { error: "Bucket tidak ditemukan" };
     }
     const { uploadId, partNumber } = query as { uploadId?: string; partNumber?: string };
-    if (!uploadId || !partNumber || !request.body) {
+    const parsedPart = Number(partNumber);
+    if (!uploadId || !partNumber || !request.body || !Number.isInteger(parsedPart) || parsedPart < 1 || parsedPart > 10000) {
       set.status = 400;
-      return { error: "Missing uploadId, partNumber, or body" };
+      return { error: "Invalid uploadId, partNumber (1-10000), or body" };
     }
-    const res = await engine.uploadPart(uploadId, Number(partNumber), request.body);
-    return res;
+    const upload = db
+      .select()
+      .from(multipartUploads)
+      .where(and(eq(multipartUploads.uploadId, uploadId), eq(multipartUploads.bucketId, bucket.id)))
+      .get();
+    if (!upload) {
+      set.status = 404;
+      return { error: "Multipart upload tidak ditemukan untuk bucket ini" };
+    }
+    try {
+      const res = await engine.uploadPart(uploadId, parsedPart, request.body);
+      return res;
+    } catch (err: any) {
+      set.status = 500;
+      return { error: err?.message || "Gagal mengunggah part" };
+    }
   });
 
   // Browser Multipart Upload: Complete
@@ -175,8 +221,14 @@ export function createBucketsRoutes(
       set.status = 400;
       return { error: "Missing key or uploadId" };
     }
-    const res = await engine.completeMultipart(bucket.name, key, uploadId);
-    return res;
+    try {
+      const res = await engine.completeMultipart(bucket.name, key, uploadId);
+      return res;
+    } catch (err: any) {
+      const msg = String(err?.message || "");
+      set.status = msg === "NoSuchUpload" || msg === "NoSuchBucket" ? 404 : 400;
+      return { error: msg || "Gagal menyelesaikan multipart upload" };
+    }
   });
 
   // Browser Multipart Upload: Abort
@@ -191,6 +243,15 @@ export function createBucketsRoutes(
       set.status = 400;
       return { error: "Missing uploadId" };
     }
+    const upload = db
+      .select()
+      .from(multipartUploads)
+      .where(and(eq(multipartUploads.uploadId, uploadId), eq(multipartUploads.bucketId, bucket.id)))
+      .get();
+    if (!upload) {
+      set.status = 404;
+      return { error: "Multipart upload tidak ditemukan untuk bucket ini" };
+    }
     await engine.abortMultipart(uploadId);
     return { success: true };
   });
@@ -203,11 +264,11 @@ export function createBucketsRoutes(
       return { error: "Bucket tidak ditemukan" };
     }
     const { folderName, prefix } = body as { folderName?: string; prefix?: string };
-    if (!folderName) {
+    const cleanName = (folderName || "").trim().replace(/^\/+|\/+$/g, "");
+    if (!cleanName) {
       set.status = 400;
       return { error: "Nama folder tidak boleh kosong" };
     }
-    const cleanName = folderName.trim().replace(/^\/+|\/+$/g, "");
     const basePrefix = prefix ? prefix.replace(/^\/+|\/+$/g, "") + "/" : "";
     const folderKey = `${basePrefix}${cleanName}/`;
 
@@ -233,20 +294,38 @@ export function createBucketsRoutes(
       set.status = 404;
       return "Bucket not found";
     }
-    const key = query.key as string;
-    const { obj, response: driveRes } = await engine.getObject(bucket.name, key);
+    const key = typeof query.key === "string" ? query.key : "";
+    if (!key) {
+      set.status = 400;
+      return { error: "Parameter 'key' wajib diisi" };
+    }
+    try {
+      const { obj, response: driveRes } = await engine.getObject(bucket.name, key);
+      const safeName = sanitizeFilename(key.split("/").pop() || "download");
 
-    set.status = driveRes.status;
-    set.headers["Content-Type"] = obj.contentType || "application/octet-stream";
-    set.headers["Content-Disposition"] = `attachment; filename="${key.split("/").pop()}"`;
-    return driveRes.body;
+      set.status = driveRes.status;
+      set.headers["Content-Type"] = obj.contentType || "application/octet-stream";
+      set.headers["Content-Disposition"] = `attachment; filename="${safeName}"`;
+      return driveRes.body;
+    } catch (err: any) {
+      const msg = String(err?.message || "");
+      set.status = msg === "NoSuchKey" || msg === "NoSuchBucket" ? 404 : 500;
+      return { error: msg || "Gagal mengunduh file" };
+    }
   });
 
   // Delete Object
-  router.delete("/buckets/:id/objects", async ({ params, query }) => {
+  router.delete("/buckets/:id/objects", async ({ params, query, set }) => {
     const bucket = db.select().from(buckets).where(eq(buckets.id, params.id)).get();
-    if (!bucket) return { success: false };
-    const key = query.key as string;
+    if (!bucket) {
+      set.status = 404;
+      return { success: false, error: "Bucket tidak ditemukan" };
+    }
+    const key = typeof query.key === "string" ? query.key : "";
+    if (!key) {
+      set.status = 400;
+      return { success: false, error: "Parameter 'key' wajib diisi" };
+    }
     await engine.deleteObject(bucket.name, key);
     return { success: true };
   });
@@ -269,10 +348,31 @@ export function createBucketsRoutes(
       return { error: "Parameter 'key' wajib diisi" };
     }
 
+    const upperMethod = String(method || "GET").toUpperCase();
+    if (!["GET", "PUT", "HEAD"].includes(upperMethod)) {
+      set.status = 400;
+      return { error: "Method presign hanya mendukung GET, PUT, atau HEAD" };
+    }
+
     const rawTtl = expiresIn ?? expiresInSeconds ?? 3600;
     const ttl = Math.min(604800, Math.max(60, Math.floor(Number(rawTtl) || 3600)));
 
-    let keyRow = db.select().from(s3AccessKeys).all()[0];
+    const allKeys = db.select().from(s3AccessKeys).all();
+    let keyRow = allKeys.find((k) => {
+      if (upperMethod === "PUT" && k.permissions === "read_only") return false;
+      if (k.allowedBuckets) {
+        try {
+          const parsed = JSON.parse(k.allowedBuckets);
+          if (Array.isArray(parsed) && parsed.length > 0 && !parsed.includes(bucket.name)) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    });
+
     let secretKey = "";
     if (keyRow) {
       secretKey = await cipher.decrypt(keyRow.secretHash);
@@ -305,7 +405,7 @@ export function createBucketsRoutes(
       accessKeyId: keyRow.accessKeyId,
       secretKey,
       expiresInSeconds: ttl,
-      method,
+      method: upperMethod,
     });
 
     const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();

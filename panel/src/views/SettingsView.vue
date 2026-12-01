@@ -83,10 +83,10 @@
         </div>
       </div>
 
-      <!-- Section 2: S3 CORS Policy (:9000) -->
+      <!-- Section 2: S3 CORS Policy -->
       <div class="p-5 sm:p-6 space-y-5">
         <div class="border-b border-subtle pb-3">
-          <h2 class="font-bold text-sm text-primary">Kebijakan CORS S3 (:9000)</h2>
+          <h2 class="font-bold text-sm text-primary">Kebijakan CORS S3 (:{{ s3Port }})</h2>
           <p class="text-xs text-muted mt-0.5">Atur origin browser yang diizinkan mengakses endpoint S3 secara langsung.</p>
         </div>
 
@@ -278,65 +278,10 @@
         </div>
 
         <div class="space-y-2.5 text-xs text-secondary leading-relaxed">
-          <!-- VPS Fallback Storage Control -->
-          <div class="p-3.5 bg-canvas border border-subtle rounded-xl space-y-3">
-            <div class="flex items-center justify-between gap-2">
-              <div>
-                <div class="font-semibold text-primary">Penyimpanan Fallback VPS</div>
-                <p class="text-[11px] text-muted">Simpan sementara di disk VPS bila semua akun Drive penuh/error.</p>
-              </div>
-              <label class="inline-flex items-center gap-1.5 cursor-pointer font-mono text-xs">
-                <input
-                  v-model="fallbackCfg.enabled"
-                  type="checkbox"
-                  class="w-4 h-4 rounded border-subtle accent-neutral-900 dark:accent-white"
-                />
-                <span class="text-primary">{{ fallbackCfg.enabled ? "Aktif" : "Mati" }}</span>
-              </label>
-            </div>
-
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
-              <div class="space-y-1">
-                <label class="font-semibold text-secondary">Batas Kuota VPS (MB, 0 = tak terbatas)</label>
-                <input
-                  v-model.number="fallbackCfg.maxMb"
-                  type="number"
-                  min="0"
-                  class="w-full px-2.5 py-1.5 bg-surface border border-subtle rounded-lg font-mono text-primary focus:outline-none focus:border-border-strong"
-                />
-              </div>
-              <div class="flex flex-col justify-end space-y-1.5">
-                <label class="flex items-center gap-2 cursor-pointer text-secondary">
-                  <input v-model="fallbackCfg.autoSyncToDrive" type="checkbox" class="w-3.5 h-3.5 accent-neutral-900 dark:accent-white" />
-                  <span>Auto-migrasi ke Drive tiap 1 jam</span>
-                </label>
-                <label class="flex items-center gap-2 cursor-pointer text-secondary">
-                  <input v-model="fallbackCfg.notifyOnFallback" type="checkbox" class="w-3.5 h-3.5 accent-neutral-900 dark:accent-white" />
-                  <span>Kirim alert webhook saat fallback</span>
-                </label>
-              </div>
-            </div>
-
-            <div class="pt-2 border-t border-subtle flex items-center justify-between gap-2 text-[11px] font-mono">
-              <span class="text-secondary">
-                Tersimpan di VPS: <strong class="text-primary">{{ fallbackStats.objectsCount }}</strong> objek ({{ formatBytes(fallbackStats.totalBytes) }})
-              </span>
-              <button
-                v-if="fallbackStats.objectsCount > 0"
-                type="button"
-                @click="syncFallbackToDrive"
-                :disabled="syncingFallback"
-                class="px-2.5 py-1 rounded-lg bg-neutral-900 text-white dark:bg-white dark:text-neutral-950 font-semibold hover:scale-[1.02] active:scale-[0.98] transition-all disabled:opacity-50"
-              >
-                {{ syncingFallback ? "Memigrasikan..." : "Migrasikan ke Drive" }}
-              </button>
-            </div>
-          </div>
-
           <div class="p-3 bg-canvas border border-subtle rounded-xl space-y-1">
             <div class="font-semibold text-primary">1. Kunci Enkripsi Wajib Disimpan</div>
             <p class="text-[11px] text-muted">
-              Snapshot <code>gdrives3.db</code> tidak dapat mendekripsi token OAuth atau S3 Secret Key tanpa <code>GDRIVES3_ENCRYPTION_KEY</code> (atau file <code>.enckey</code>). Simpan keduanya di lokasi terpisah.
+              Snapshot <code>gdrives3.db</code> tidak dapat mendekripsi token OAuth, S3 Access Key, maupun kredensial Layer 2 tanpa <code>GDRIVES3_ENCRYPTION_KEY</code> (atau file <code>.enckey</code>). Simpan keduanya di lokasi terpisah.
             </p>
           </div>
           <div class="p-3 bg-canvas border border-subtle rounded-xl space-y-1">
@@ -358,25 +303,14 @@ import { useToast } from "../composables/useToast";
 import { formatBytes } from "../lib/format";
 
 const toast = useToast();
+const s3Port = ref<number>(9000);
 const saving = ref(false);
 const testing = ref(false);
 const auditing = ref(false);
 const cleaningAudit = ref(false);
 const retryingDeletes = ref(false);
-const syncingFallback = ref(false);
 const auditResult = ref<any | null>(null);
 const pendingDeletes = ref<any[]>([]);
-const fallbackCfg = ref({
-  enabled: true,
-  maxMb: 0,
-  autoSyncToDrive: true,
-  notifyOnFallback: true,
-});
-const fallbackStats = ref({
-  objectsCount: 0,
-  totalBytes: 0,
-  items: [] as any[],
-});
 
 const allMethods = ["GET", "PUT", "POST", "DELETE", "HEAD"];
 
@@ -399,49 +333,32 @@ const originsText = ref("*");
 const headersText = ref("*");
 
 async function loadSettings() {
-  const [wRes, cRes, pRes, fRes] = await Promise.all([
-    fetch("/api/settings/webhook"),
-    fetch("/api/settings/cors"),
-    fetch("/api/storage/pending-deletes"),
-    fetch("/api/storage/fallback"),
-  ]);
-
-  if (wRes.ok) {
-    webhook.value = await wRes.json();
-  }
-  if (cRes.ok) {
-    const data = await cRes.json();
-    cors.value = data;
-    originsText.value = (data.allowedOrigins || ["*"]).join("\n");
-    headersText.value = (data.allowedHeaders || ["*"]).join(", ");
-  }
-  if (pRes.ok) {
-    pendingDeletes.value = await pRes.json();
-  }
-  if (fRes.ok) {
-    const data = await fRes.json();
-    if (data.config) fallbackCfg.value = data.config;
-    if (data.stats) fallbackStats.value = data.stats;
-  }
-}
-
-async function syncFallbackToDrive() {
-  syncingFallback.value = true;
   try {
-    const res = await fetch("/api/storage/fallback/sync", { method: "POST" });
-    if (res.ok) {
-      const data = await res.json();
-      toast.success(`Migrasi selesai: ${data.migrated} berhasil, ${data.failed} gagal, tersisa ${data.remaining}`);
-      const fRes = await fetch("/api/storage/fallback");
-      if (fRes.ok) {
-        const fData = await fRes.json();
-        if (fData.stats) fallbackStats.value = fData.stats;
-      }
-    } else {
-      toast.error("Gagal memigrasikan objek fallback ke Drive");
+    const [wRes, cRes, pRes, sRes] = await Promise.all([
+      fetch("/api/settings/webhook"),
+      fetch("/api/settings/cors"),
+      fetch("/api/storage/pending-deletes"),
+      fetch("/api/stats"),
+    ]);
+
+    if (wRes.ok) {
+      webhook.value = await wRes.json();
     }
-  } finally {
-    syncingFallback.value = false;
+    if (cRes.ok) {
+      const data = await cRes.json();
+      cors.value = data;
+      originsText.value = (data.allowedOrigins || ["*"]).join("\n");
+      headersText.value = (data.allowedHeaders || ["*"]).join(", ");
+    }
+    if (pRes.ok) {
+      pendingDeletes.value = await pRes.json();
+    }
+    if (sRes.ok) {
+      const stats = await sRes.json();
+      if (stats?.s3Port) s3Port.value = Number(stats.s3Port);
+    }
+  } catch {
+    toast.error("Gagal memuat pengaturan sistem");
   }
 }
 
@@ -455,6 +372,8 @@ async function runAudit() {
     } else {
       toast.error("Gagal menjalankan audit Google Drive");
     }
+  } catch {
+    toast.error("Kesalahan jaringan saat menjalankan audit");
   } finally {
     auditing.value = false;
   }
@@ -476,7 +395,11 @@ async function cleanMissingFromDb() {
       const data = await res.json();
       toast.success(`${data.removedDbObjects} metadata dibersihkan dari SQLite`);
       await runAudit();
+    } else {
+      toast.error("Gagal membersihkan metadata dari SQLite");
     }
+  } catch {
+    toast.error("Kesalahan jaringan saat membersihkan metadata");
   } finally {
     cleaningAudit.value = false;
   }
@@ -501,7 +424,11 @@ async function deleteOrphansFromDrive() {
       const data = await res.json();
       toast.success(`${data.deletedDriveFiles} file orphan dihapus dari Google Drive`);
       await runAudit();
+    } else {
+      toast.error("Gagal menghapus file orphan dari Google Drive");
     }
+  } catch {
+    toast.error("Kesalahan jaringan saat menghapus file orphan");
   } finally {
     cleaningAudit.value = false;
   }
@@ -516,7 +443,11 @@ async function retryPendingDeletes() {
       toast.success(`Berhasil menghapus ${data.succeeded} file, tersisa ${data.remaining}`);
       const pRes = await fetch("/api/storage/pending-deletes");
       if (pRes.ok) pendingDeletes.value = await pRes.json();
+    } else {
+      toast.error("Gagal memproses ulang antrean hapus Drive");
     }
+  } catch {
+    toast.error("Kesalahan jaringan saat retry antrean hapus");
   } finally {
     retryingDeletes.value = false;
   }
@@ -534,44 +465,35 @@ async function saveAll() {
       .map((s) => s.trim())
       .filter(Boolean);
 
-    const [wRes, cRes, fRes] = await Promise.all([
-      fetch("/api/settings/webhook", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(webhook.value),
-      }),
-      fetch("/api/settings/cors", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...cors.value,
-          allowedOrigins: allowedOrigins.length ? allowedOrigins : ["*"],
-          allowedHeaders: allowedHeaders.length ? allowedHeaders : ["*"],
-        }),
-      }),
-      fetch("/api/settings/fallback", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(fallbackCfg.value),
-      }),
-    ]);
-
+    const wRes = await fetch("/api/settings/webhook", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(webhook.value),
+    });
     if (!wRes.ok) {
       const err = await wRes.json().catch(() => ({}));
       toast.error(err.error || "Gagal menyimpan webhook");
       return;
     }
+
+    const cRes = await fetch("/api/settings/cors", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...cors.value,
+        allowedOrigins: allowedOrigins.length ? allowedOrigins : ["*"],
+        allowedHeaders: allowedHeaders.length ? allowedHeaders : ["*"],
+      }),
+    });
     if (!cRes.ok) {
       const err = await cRes.json().catch(() => ({}));
       toast.error(err.error || "Gagal menyimpan CORS");
       return;
     }
-    if (!fRes.ok) {
-      toast.error("Gagal menyimpan pengaturan fallback VPS");
-      return;
-    }
 
-    toast.success("Pengaturan Webhook, CORS & Fallback disimpan");
+    toast.success("Pengaturan Webhook & CORS disimpan");
+  } catch {
+    toast.error("Kesalahan jaringan saat menyimpan pengaturan");
   } finally {
     saving.value = false;
   }
@@ -591,6 +513,8 @@ async function testWebhook() {
       const err = await res.json().catch(() => ({}));
       toast.error(err.error || "Gagal mengirim uji webhook");
     }
+  } catch {
+    toast.error("Kesalahan jaringan saat menguji webhook");
   } finally {
     testing.value = false;
   }

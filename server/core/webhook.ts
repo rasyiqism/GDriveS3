@@ -1,4 +1,5 @@
 import { eq } from "drizzle-orm";
+import { lookup } from "node:dns/promises";
 import type { AppDatabase } from "../db/client";
 import { systemSettings } from "../db/schema";
 import { logger } from "./logger";
@@ -30,8 +31,8 @@ function isPrivateOrLoopbackHost(rawHost: string): boolean {
     host === "::1" ||
     host === "::" ||
     host.startsWith("fe80:") ||
-    host.startsWith("fc") ||
-    host.startsWith("fd")
+    /^f[cd][0-9a-f]{2}:/i.test(host) ||
+    /^::ffff:/i.test(host)
   ) {
     return true;
   }
@@ -113,10 +114,27 @@ export async function dispatchWebhook(
   message: string,
   details?: Record<string, any>
 ): Promise<{ ok: boolean; status: number }> {
+  const err = validateWebhookUrl(url);
+  if (err) {
+    throw new Error(err);
+  }
+
+  const parsed = new URL(url.trim());
+  const isLiteralIp =
+    /^\d{1,3}(\.\d{1,3}){3}$/.test(parsed.hostname) || parsed.hostname.includes(":");
+  if (!isLiteralIp) {
+    const records = await lookup(parsed.hostname, { all: true });
+    if (records.some((r) => isPrivateOrLoopbackHost(r.address))) {
+      throw new Error("Host resolves to an internal/private IP address");
+    }
+  }
+
   const text = `[GDriveS3] ${message}`;
-  const res = await fetch(url, {
+  const res = await fetch(url.trim(), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
     body: JSON.stringify({
       content: text, // Discord compatible
       text,          // Slack compatible

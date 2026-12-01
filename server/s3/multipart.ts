@@ -1,4 +1,4 @@
-import { eq, like, and } from "drizzle-orm";
+import { eq, and, lt } from "drizzle-orm";
 import type { AppDatabase } from "../db/client";
 import {
   buckets,
@@ -21,7 +21,8 @@ export class MultipartEngine {
   constructor(
     private db: AppDatabase,
     private deleteDriveFile: (accountId: string, driveFileId: string) => Promise<void>,
-    private uploadPayload: UploadPayloadFn
+    private uploadPayload: UploadPayloadFn,
+    private decrementAccountUsage: (accountId: string, bytes: number) => void = () => {}
   ) {}
 
   async initiate(
@@ -55,6 +56,10 @@ export class MultipartEngine {
     body: ReadableStream,
     expectedSha256?: string
   ): Promise<{ etag: string }> {
+    if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
+      throw new Error("InvalidPartNumber");
+    }
+
     const upload = this.db
       .select()
       .from(multipartUploads)
@@ -75,6 +80,18 @@ export class MultipartEngine {
       expectedSha256,
     });
 
+    // Pastikan uploadId masih aktif setelah payload selesai diunggah
+    const stillExists = this.db
+      .select()
+      .from(multipartUploads)
+      .where(eq(multipartUploads.uploadId, uploadId))
+      .get();
+    if (!stillExists) {
+      this.deleteDriveFile(uploaded.accountId, uploaded.driveFileId).catch(() => {});
+      this.decrementAccountUsage(uploaded.accountId, uploaded.size);
+      throw new Error("NoSuchUpload");
+    }
+
     // Ganti part lama jika partNumber diunggah ulang
     const existingPart = this.db
       .select()
@@ -83,6 +100,7 @@ export class MultipartEngine {
       .get();
     if (existingPart) {
       this.deleteDriveFile(existingPart.accountId, existingPart.driveFileId).catch(() => {});
+      this.decrementAccountUsage(existingPart.accountId, existingPart.size);
       this.db.delete(multipartParts).where(eq(multipartParts.id, existingPart.id)).run();
     }
 
@@ -106,7 +124,8 @@ export class MultipartEngine {
     bucketName: string,
     key: string,
     uploadId: string,
-    deleteObjectFn: (bName: string, oKey: string) => Promise<void>
+    deleteObjectFn: (bName: string, oKey: string) => Promise<void>,
+    requestedParts?: { partNumber: number; etag?: string }[]
   ): Promise<{ etag: string; size: number }> {
     const bucket = this.db.select().from(buckets).where(eq(buckets.name, bucketName)).get();
     if (!bucket) throw new Error("NoSuchBucket");
@@ -116,16 +135,37 @@ export class MultipartEngine {
       .from(multipartUploads)
       .where(eq(multipartUploads.uploadId, uploadId))
       .get();
-    if (!upload) throw new Error("NoSuchUpload");
+    if (!upload || upload.bucketId !== bucket.id || upload.objectKey !== key) {
+      throw new Error("NoSuchUpload");
+    }
 
-    const parts = this.db
+    const allParts = this.db
       .select()
       .from(multipartParts)
       .where(eq(multipartParts.uploadId, uploadId))
       .all();
-    if (parts.length === 0) throw new Error("No parts uploaded");
+    if (allParts.length === 0) throw new Error("No parts uploaded");
 
-    parts.sort((a, b) => a.partNumber - b.partNumber);
+    let parts = allParts;
+    if (requestedParts && requestedParts.length > 0) {
+      const byNum = new Map(allParts.map((p) => [p.partNumber, p]));
+      const selected: typeof allParts = [];
+      let prevNum = 0;
+      for (const req of requestedParts) {
+        if (!Number.isInteger(req.partNumber)) throw new Error("InvalidPart");
+        if (req.partNumber <= prevNum) throw new Error("InvalidPartOrder");
+        prevNum = req.partNumber;
+        const found = byNum.get(req.partNumber);
+        if (!found) throw new Error("InvalidPart");
+        if (req.etag && req.etag.replace(/^"|"$/g, "") !== found.etag) {
+          throw new Error("InvalidPart");
+        }
+        selected.push(found);
+      }
+      parts = selected;
+    } else {
+      parts.sort((a, b) => a.partNumber - b.partNumber);
+    }
 
     const concatHasher = new Bun.CryptoHasher("md5");
     let totalSize = 0;
@@ -155,25 +195,26 @@ export class MultipartEngine {
       await deleteObjectFn(bucketName, key);
     }
 
-    this.db
-      .insert(objects)
-      .values({
-        id: crypto.randomUUID(),
-        bucketId: bucket.id,
-        objectKey: key,
-        size: totalSize,
-        etag,
-        contentType: upload.contentType || "application/octet-stream",
-        metadata: upload.metadata,
-        parts: JSON.stringify(manifestParts),
-        isMultipart: 1,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run();
+    this.db.transaction((tx) => {
+      tx.insert(objects)
+        .values({
+          id: crypto.randomUUID(),
+          bucketId: bucket.id,
+          objectKey: key,
+          size: totalSize,
+          etag,
+          contentType: upload.contentType || "application/octet-stream",
+          metadata: upload.metadata,
+          parts: JSON.stringify(manifestParts),
+          isMultipart: 1,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
 
-    this.db.delete(multipartParts).where(eq(multipartParts.uploadId, uploadId)).run();
-    this.db.delete(multipartUploads).where(eq(multipartUploads.uploadId, uploadId)).run();
+      tx.delete(multipartParts).where(eq(multipartParts.uploadId, uploadId)).run();
+      tx.delete(multipartUploads).where(eq(multipartUploads.uploadId, uploadId)).run();
+    });
 
     return { etag, size: totalSize };
   }
@@ -187,6 +228,7 @@ export class MultipartEngine {
 
     for (const p of parts) {
       this.deleteDriveFile(p.accountId, p.driveFileId).catch(() => {});
+      this.decrementAccountUsage(p.accountId, p.size);
     }
 
     this.db.delete(multipartParts).where(eq(multipartParts.uploadId, uploadId)).run();
@@ -224,9 +266,8 @@ export class MultipartEngine {
     const staleUploads = this.db
       .select()
       .from(multipartUploads)
-      .where(like(multipartUploads.createdAt, "%"))
-      .all()
-      .filter((u) => u.createdAt < cutoff);
+      .where(lt(multipartUploads.createdAt, cutoff))
+      .all();
 
     for (const u of staleUploads) {
       await this.abort(u.uploadId).catch(() => {});

@@ -59,12 +59,26 @@
             <span>&bull;</span>
             <span>Upload Hari Ini: <strong class="text-secondary font-medium">{{ formatBytes(acc.dailyBytes) }}</strong> (Maks 750GB)</span>
             <span>&bull;</span>
+            <span>Bobot: <strong class="text-secondary font-medium">{{ acc.weight ?? 1 }}</strong></span>
+            <span>&bull;</span>
             <span>Ditautkan: {{ new Date(acc.createdAt).toLocaleDateString() }}</span>
           </div>
         </div>
 
         <!-- Row Actions (Icon & Compact Tactile Buttons) -->
         <div class="flex items-center justify-end gap-2 shrink-0 pt-2 md:pt-0 border-t md:border-t-0 border-subtle">
+          <div class="inline-flex items-center gap-1 border border-subtle rounded-lg px-2 py-1 bg-canvas">
+            <span class="text-[10px] font-mono text-muted">Bobot</span>
+            <input
+              type="number"
+              min="0"
+              max="100"
+              :value="acc.weight ?? 1"
+              @change="updateWeight(acc.id, ($event.target as HTMLInputElement).value)"
+              aria-label="Bobot Akun"
+              class="w-12 bg-transparent text-xs font-mono text-primary text-center focus:outline-none"
+            />
+          </div>
           <button
             @click="syncAccount(acc.id, acc.email)"
             :disabled="syncingId === acc.id"
@@ -128,13 +142,13 @@
             <li>Buka <a href="https://console.cloud.google.com" target="_blank" class="text-studio underline">Google Cloud Console</a>.</li>
             <li>Aktifkan <strong>Google Drive API</strong>.</li>
             <li>Buat OAuth Client ID (Web App) dengan Redirect URI:</li>
-            <li class="p-1.5 bg-surface-raised border border-subtle rounded text-[11px] select-all break-all">http://localhost:8787/api/accounts/callback</li>
+            <li class="p-1.5 bg-surface-raised border border-subtle rounded text-[11px] select-all break-all">{{ dynamicRedirectUri }}</li>
             <li>Salin kredensial ke file <strong>.env</strong> di root folder:</li>
           </ol>
           <div class="p-2.5 bg-neutral-950 text-neutral-100 rounded-lg text-[11px] select-all">
             GDRIVES3_GOOGLE_CLIENT_ID="xxx.apps.googleusercontent.com"<br/>
             GDRIVES3_GOOGLE_CLIENT_SECRET="GOCSPX-xxx"<br/>
-            GDRIVES3_GOOGLE_REDIRECT_URI="http://localhost:8787/api/accounts/callback"
+            GDRIVES3_GOOGLE_REDIRECT_URI="{{ dynamicRedirectUri }}"
           </div>
         </div>
 
@@ -152,7 +166,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from "vue";
+import { ref, computed, onMounted } from "vue";
 import AppIcon from "../components/AppIcon.vue";
 import { useToast } from "../composables/useToast";
 import { formatBytes } from "../lib/format";
@@ -161,6 +175,11 @@ const toast = useToast();
 const accounts = ref<any[]>([]);
 const showOauthHelp = ref(false);
 const syncingId = ref<string | null>(null);
+const dynamicRedirectUri = computed(() =>
+  typeof window !== "undefined"
+    ? `${window.location.origin}/api/accounts/callback`
+    : "http://localhost:8787/api/accounts/callback"
+);
 
 function getPercent(usage: number, limit: number) {
   if (!limit || limit === 0) return 0;
@@ -175,8 +194,32 @@ function getBarColor(usage: number, limit: number) {
 }
 
 async function loadAccounts() {
-  const res = await fetch("/api/accounts");
-  if (res.ok) accounts.value = await res.json();
+  try {
+    const res = await fetch("/api/accounts");
+    if (res.ok) accounts.value = await res.json();
+  } catch {
+    toast.error("Gagal memuat daftar akun Google Drive");
+  }
+}
+
+async function updateWeight(id: string, rawVal: string) {
+  const weight = Math.min(100, Math.max(0, Math.floor(Number(rawVal) || 0)));
+  try {
+    const res = await fetch(`/api/accounts/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ weight }),
+    });
+    if (res.ok) {
+      toast.success(`Bobot akun diperbarui menjadi ${weight}`);
+      await loadAccounts();
+    } else {
+      const err = await res.json().catch(() => ({}));
+      toast.error(err.error || "Gagal memperbarui bobot akun");
+    }
+  } catch {
+    toast.error("Kesalahan jaringan saat memperbarui bobot");
+  }
 }
 
 async function syncAccount(id: string, email: string) {
@@ -199,23 +242,36 @@ async function syncAccount(id: string, email: string) {
 }
 
 async function connectAccount() {
-  const res = await fetch("/api/accounts/connect");
-  if (res.ok) {
-    const data = await res.json();
-    window.location.href = data.url;
-  } else {
-    const err = await res.json().catch(() => ({}));
-    showOauthHelp.value = true;
-    toast.error(err.error || "Gagal menghubungkan Google Drive");
+  try {
+    const res = await fetch("/api/accounts/connect");
+    if (res.ok) {
+      const data = await res.json();
+      window.location.href = data.url;
+    } else {
+      const err = await res.json().catch(() => ({}));
+      if (res.status === 400) {
+        showOauthHelp.value = true;
+      }
+      toast.error(err.error || "Gagal menghubungkan Google Drive");
+    }
+  } catch {
+    toast.error("Kesalahan jaringan saat memulai OAuth");
   }
 }
 
 async function deleteAccount(id: string, email: string) {
   if (!confirm(`Putuskan akun '${email}' dari pool GDriveS3?`)) return;
-  const res = await fetch(`/api/accounts/${id}`, { method: "DELETE" });
-  if (res.ok) {
-    toast.success("Akun berhasil diputuskan");
-    loadAccounts();
+  try {
+    const res = await fetch(`/api/accounts/${id}`, { method: "DELETE" });
+    if (res.ok) {
+      toast.success("Akun berhasil diputuskan");
+      loadAccounts();
+    } else {
+      const err = await res.json().catch(() => ({}));
+      toast.error(err.error || "Gagal memutuskan akun");
+    }
+  } catch {
+    toast.error("Kesalahan jaringan saat memutuskan akun");
   }
 }
 

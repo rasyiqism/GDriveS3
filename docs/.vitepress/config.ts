@@ -3,10 +3,13 @@ import { defineConfig } from "vitepress";
 export default defineConfig({
   title: "GDriveS3",
   description: "S3-Compatible Object Storage over Google Drive",
-  base: "/GDriveS3/",
+  base: "/",
   cleanUrls: true,
+  sitemap: {
+    hostname: "https://gdrives3.crediblemark.com",
+  },
   head: [
-    ["link", { rel: "icon", type: "image/svg+xml", href: "/GDriveS3/logo.svg" }],
+    ["link", { rel: "icon", type: "image/svg+xml", href: "/logo.svg" }],
   ],
   themeConfig: {
     logo: "/logo.svg",

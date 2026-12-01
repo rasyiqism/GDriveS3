@@ -53,14 +53,18 @@ Open the Web Panel at `http://localhost:8787` and sign in with the default admin
 1. Go to **Google Drive Pool**.
 2. Click **+ Tautkan Akun** (Link Account) in the top-right header.
 3. Grant Google Drive permissions on the Google consent page.
-4. Once connected, the account appears in the pool list with its storage usage and daily upload limit (`750 GB/day` per Google account).
+4. Once connected, the account appears in the pool list with its storage usage, customizable weight, and daily upload limit (`750 GB/day` per Google account).
+
+![Google Drive Pool](/screenshots/drive-pool.png)
 
 ### B. Selecting a Balancing Strategy
 On the **Dashboard**, choose how new S3 uploads are distributed across linked accounts:
-- **Round Robin**: Alternates evenly across all active accounts.
+- **Round Robin**: Alternates evenly across all active accounts (weighted by account weight).
 - **Least Used**: Prioritizes the account with the most free storage space.
 - **Fill First**: Fills the primary account until full before moving to the next.
 - **Hash Key**: Deterministically maps an object *key* to the same account.
+
+![Dashboard & Balancing Strategy](/screenshots/dashboard.jpg)
 
 ### C. Managing Buckets & Files
 1. Open **Buckets & File** and click **+ Buat Bucket** (use lowercase letters, numbers, `-`, or `.`).
@@ -69,9 +73,21 @@ On the **Dashboard**, choose how new S3 uploads are distributed across linked ac
    - **Upload Files**: Files larger than `10 MB` are automatically uploaded using *sliced multipart upload*.
    - **Share Links**: Click the share icon on any file row to generate an **S3 Presigned URL** (1 hour, 24 hours, or 7 days).
 
+![File Manager](/screenshots/file-manager.png)
+
 ### D. Creating S3 Access Keys
 1. Open **S3 Access Keys** and click **+ Buat Key**.
-2. Save the **Access Key ID** and **Secret Access Key** — the *Secret Key* is shown only once upon creation.
+2. Choose **Read / Write** or **Read-Only** permissions and optionally restrict access to specific buckets.
+3. Save the **Access Key ID** and **Secret Access Key** — the *Secret Key* is shown only once upon creation.
+
+![S3 Access Keys](/screenshots/access-keys.png)
+
+### E. Configuring Layer 2 S3 Pool
+1. Open **Layer 2 S3 Pool** and click **+ Tambah Provider S3**.
+2. Choose a quick preset (**Cloudflare R2**, **Backblaze B2**, **Storj DCS**, **Neon Object Storage**, **Supabase S3**, or **MinIO / Custom**) and enter your bucket, endpoint, and S3 credentials.
+3. Click **Uji Koneksi** to verify connectivity. When Google Drive accounts fail or reach quota, GDriveS3 automatically fails over across active Layer 2 providers in priority order without touching local VPS disk, and can migrate objects back to Drive hourly or on demand via **Migrasikan ke Drive**.
+
+![Layer 2 S3 Pool](/screenshots/layer2-pool.png)
 
 ---
 

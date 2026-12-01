@@ -123,4 +123,38 @@ describe("Storage Balancer (Real Class)", () => {
     expect(updated?.storageUsage).toBe(350);
     expect(updated?.dailyBytes).toBe(150);
   });
+
+  it("should honor account weights in round_robin and failover when token refresh fails", async () => {
+    setStrategy("round_robin");
+    db.update(driveAccounts).set({ weight: 3 }).where(eq(driveAccounts.id, "acc-1")).run();
+    db.update(driveAccounts).set({ weight: 1 }).where(eq(driveAccounts.id, "acc-2")).run();
+
+    const picks: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      picks.push((await balancer.pickAccount(`w-${i}`)).account.id);
+    }
+    expect(picks.filter((id) => id === "acc-1").length).toBe(3);
+    expect(picks.filter((id) => id === "acc-2").length).toBe(1);
+
+    // Simulate token refresh failure on acc-1 -> balancer should mark revoked & failover to acc-2
+    db.insert(systemSettings)
+      .values({ key: "balancing_rr_cursor", value: "0" })
+      .onConflictDoUpdate({ target: systemSettings.key, set: { value: "0" } })
+      .run();
+    const encFail = await cipher.encrypt("bad-refresh-token");
+    db.update(driveAccounts).set({ refreshToken: encFail, weight: 1 }).where(eq(driveAccounts.id, "acc-1")).run();
+    const failingOAuth = {
+      refreshAccessToken: async (rt: string) => {
+        if (rt === "bad-refresh-token") throw new Error("Google token refresh gagal: invalid_grant");
+        return "healthy-token";
+      },
+    } as unknown as GoogleOAuth;
+    const failoverBalancer = new Balancer(db, failingOAuth, cipher);
+
+    const res = await failoverBalancer.pickAccount("failover-key");
+    expect(res.account.id).toBe("acc-2");
+    expect(res.accessToken).toBe("healthy-token");
+    const acc1 = db.select().from(driveAccounts).where(eq(driveAccounts.id, "acc-1")).get();
+    expect(acc1?.status).toBe("revoked");
+  });
 });

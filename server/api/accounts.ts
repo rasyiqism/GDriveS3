@@ -143,6 +143,26 @@ export function createAccountsRoutes(
     }
   });
 
+  // Update Account Weight
+  router.patch("/accounts/:id", async ({ params, body, set }) => {
+    const acc = db.select().from(driveAccounts).where(eq(driveAccounts.id, params.id)).get();
+    if (!acc) {
+      set.status = 404;
+      return { error: "Akun tidak ditemukan" };
+    }
+    const payload = (body as { weight?: number }) || {};
+    const parsed = Number(payload.weight);
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 100) {
+      set.status = 400;
+      return { error: "Weight harus berupa bilangan bulat 0 sampai 100" };
+    }
+    db.update(driveAccounts)
+      .set({ weight: parsed, updatedAt: new Date().toISOString() })
+      .where(eq(driveAccounts.id, acc.id))
+      .run();
+    return { success: true, weight: parsed };
+  });
+
   // Disconnect Account
   router.delete("/accounts/:id", async ({ params }) => {
     db.delete(driveAccounts).where(eq(driveAccounts.id, params.id)).run();

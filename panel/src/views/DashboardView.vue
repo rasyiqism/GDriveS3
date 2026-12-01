@@ -180,12 +180,12 @@
             </div>
           </div>
           <RouterLink
-            to="/settings"
+            to="/layer2"
             class="p-2 bg-canvas border border-subtle rounded-lg hover:bg-surface-raised transition-colors col-span-2 sm:col-span-1"
           >
-            <div class="text-muted">Fallback VPS</div>
-            <div class="font-bold mt-0.5" :class="stats.localFallbackCount > 0 ? 'text-warning' : 'text-primary'">
-              {{ stats.localFallbackCount ?? 0 }} ({{ formatBytes(stats.localFallbackBytes || 0) }})
+            <div class="text-muted">Layer 2 S3 ({{ stats.layer2ProvidersCount ?? 0 }})</div>
+            <div class="font-bold mt-0.5" :class="stats.layer2Count > 0 ? 'text-warning' : 'text-primary'">
+              {{ stats.layer2Count ?? 0 }} ({{ formatBytes(stats.layer2Bytes || 0) }})
             </div>
           </RouterLink>
         </div>
@@ -278,9 +278,10 @@ const stats = ref({
   totalStorageUsage: 0,
   totalObjectBytes: 0,
   pendingDeletesCount: 0,
-  localFallbackCount: 0,
-  localFallbackBytes: 0,
-  localFallbackEnabled: true,
+  layer2Count: 0,
+  layer2Bytes: 0,
+  layer2Enabled: true,
+  layer2ProvidersCount: 0,
   driveTelemetry: {
     totalRequests: 0,
     rateLimitHits: 0,
@@ -348,6 +349,7 @@ async function runGarbageCollection() {
     if (res.ok) {
       const data = await res.json();
       toast.success(data.message || "Pembersihan selesai!");
+      await fetchStats();
     } else {
       toast.error("Gagal menjalankan garbage collection");
     }

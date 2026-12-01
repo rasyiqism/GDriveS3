@@ -1,10 +1,9 @@
-import { eq, and, sql } from "drizzle-orm";
-import { existsSync, copyFileSync, renameSync, unlinkSync } from "node:fs";
-import { basename, join, resolve, sep } from "node:path";
+import { eq, and, asc, sql } from "drizzle-orm";
 import type { AppDatabase } from "../db/client";
 import {
   buckets,
   driveAccounts,
+  externalS3Providers,
   multipartParts,
   objects,
   pendingDriveDeletes,
@@ -17,28 +16,36 @@ import type { GoogleOAuth } from "../drive/oauth";
 import { notifyWebhookIfEnabled } from "../core/webhook";
 import { logger } from "../core/logger";
 import {
-  LOCAL_VPS_ACCOUNT_ID,
-  ensureFallbackDir,
-  ensureSpoolDir,
-  getLocalFallbackConfig,
-} from "../core/fallbackConfig";
+  LAYER2_ACCOUNT_PREFIX,
+  isLayer2Account,
+  toLayer2AccountId,
+  extractLayer2ProviderId,
+  getLayer2Config,
+} from "../core/layer2Config";
+import { ExternalS3Client } from "./externalClient";
 import { MultipartEngine, type UploadPayloadFn } from "./multipart";
 
 function parseByteRange(
   rangeHeader: string,
   totalSize: number
-): { start: number; end: number } | null {
+): { start: number; end: number } {
   const match = rangeHeader.trim().match(/^bytes=(\d*)-(\d*)$/i);
-  if (!match || totalSize <= 0) return null;
+  if (!match || totalSize <= 0) {
+    throw new Error("InvalidRange");
+  }
   const [, rawStart, rawEnd] = match;
-  if (!rawStart && !rawEnd) return null;
+  if (!rawStart && !rawEnd) {
+    throw new Error("InvalidRange");
+  }
 
   let start: number;
   let end: number;
   if (!rawStart) {
     // Suffix byte range: bytes=-500
     const suffix = Number(rawEnd);
-    if (!Number.isFinite(suffix) || suffix <= 0) return null;
+    if (!Number.isFinite(suffix) || suffix <= 0) {
+      throw new Error("InvalidRange");
+    }
     start = Math.max(0, totalSize - suffix);
     end = totalSize - 1;
   } else {
@@ -65,21 +72,46 @@ export class S3Engine {
     this.multipart = new MultipartEngine(
       this.db,
       this.deleteDriveFile.bind(this),
-      this.uploadWithDriveOrFallback.bind(this)
+      this.uploadWithDriveOrLayer2.bind(this),
+      this.decrementAccountUsage.bind(this)
     );
   }
 
-  private resolveFallbackPath(fileId: string): string {
-    const dir = resolve(ensureFallbackDir(this.dataDir));
-    const safeName = basename(fileId);
-    const full = resolve(dir, safeName);
-    if (!full.startsWith(dir + sep)) {
-      throw new Error("Invalid local fallback path");
+  private async resolveLayer2Provider(accountId: string) {
+    const providerId = extractLayer2ProviderId(accountId);
+    const provider = this.db
+      .select()
+      .from(externalS3Providers)
+      .where(eq(externalS3Providers.id, providerId))
+      .get();
+    if (!provider) {
+      throw new Error(`Provider S3 Layer 2 (${providerId}) tidak ditemukan`);
     }
-    return full;
+    const secretAccessKey = await this.cipher.decrypt(provider.secretAccessKey);
+    return { provider, secretAccessKey };
   }
 
-  private async uploadWithDriveOrFallback(params: {
+  private buildLayer2RemoteKey(prefix: string, bucketName: string, key: string): string {
+    const cleanPrefix = (prefix || "").replace(/^\/+|\/+$/g, "");
+    const safeKey = key.replace(/^\/+/, "");
+    const base = cleanPrefix ? `${cleanPrefix}/${bucketName}` : bucketName;
+    return `${base}/${crypto.randomUUID()}-${safeKey}`;
+  }
+
+  private incrementLayer2Usage(providerId: string, bytes: number) {
+    if (bytes <= 0) return;
+    this.db
+      .update(externalS3Providers)
+      .set({
+        storageUsage: sql`coalesce(${externalS3Providers.storageUsage}, 0) + ${bytes}`,
+        lastError: null,
+        updatedAt: new Date().toISOString(),
+      })
+      .where(eq(externalS3Providers.id, providerId))
+      .run();
+  }
+
+  private async uploadWithDriveOrLayer2(params: {
     bucketName: string;
     objectKey: string;
     driveFileName: string;
@@ -87,16 +119,19 @@ export class S3Engine {
     body: ReadableStream;
     expectedSha256?: string;
   }): Promise<{ accountId: string; driveFileId: string; size: number; etag: string }> {
-    const fallbackCfg = getLocalFallbackConfig(this.db);
-
-    // Mode Zero Local Storage (fallback nonaktif): stream langsung ke Drive
-    if (!fallbackCfg.enabled) {
+    // 1. Coba Google Drive terlebih dahulu secara streaming (tanpa menyentuh body sebelum uploadUrl siap)
+    try {
       const { account, accessToken } = await this.balancer.pickAccount(params.objectKey);
       const rootFolderId = account.folderId || "";
       const bucketFolderId = await DriveClient.ensureSubfolder(
         accessToken,
         params.bucketName,
         rootFolderId
+      );
+      const uploadUrl = await DriveClient.initiateResumableUpload(
+        accessToken,
+        bucketFolderId || rootFolderId,
+        params.driveFileName
       );
 
       const hasher = new Bun.CryptoHasher("md5");
@@ -114,10 +149,8 @@ export class S3Engine {
         })
       );
 
-      const driveFileId = await DriveClient.uploadStream(
-        accessToken,
-        bucketFolderId || rootFolderId,
-        params.driveFileName,
+      const driveFileId = await DriveClient.putResumableStream(
+        uploadUrl,
         params.contentType,
         countingStream
       );
@@ -137,104 +170,106 @@ export class S3Engine {
         size: totalBytes,
         etag: hasher.digest("hex"),
       };
-    }
-
-    // Mode Fallback VPS Aktif: spool ke file sementara agar aman di-fallback bila Drive gagal di tengah stream
-    const spoolDir = ensureSpoolDir(this.dataDir);
-    const spoolPath = join(spoolDir, `${crypto.randomUUID()}.tmp`);
-    const hasher = new Bun.CryptoHasher("md5");
-    const shaHasher = params.expectedSha256 ? new Bun.CryptoHasher("sha256") : null;
-    let totalBytes = 0;
-
-    const writer = Bun.file(spoolPath).writer();
-    const reader = params.body.getReader();
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value && value.byteLength > 0) {
-          hasher.update(value);
-          if (shaHasher) shaHasher.update(value);
-          totalBytes += value.byteLength;
-          writer.write(value);
-        }
-      }
-      await writer.end();
-    } catch (err) {
-      try {
-        await writer.end();
-      } catch {
-        // ignore
-      }
-      if (existsSync(spoolPath)) unlinkSync(spoolPath);
-      throw err;
-    }
-
-    if (params.expectedSha256 && shaHasher) {
-      const actualSha = shaHasher.digest("hex");
-      if (actualSha !== params.expectedSha256.toLowerCase()) {
-        if (existsSync(spoolPath)) unlinkSync(spoolPath);
-        throw new Error("XAmzContentSHA256Mismatch");
-      }
-    }
-
-    const etag = hasher.digest("hex");
-
-    // Coba unggah ke Google Drive terlebih dahulu
-    try {
-      const { account, accessToken } = await this.balancer.pickAccount(params.objectKey);
-      const rootFolderId = account.folderId || "";
-      const bucketFolderId = await DriveClient.ensureSubfolder(
-        accessToken,
-        params.bucketName,
-        rootFolderId
-      );
-      const driveFileId = await DriveClient.uploadStream(
-        accessToken,
-        bucketFolderId || rootFolderId,
-        params.driveFileName,
-        params.contentType,
-        Bun.file(spoolPath).stream()
-      );
-      if (existsSync(spoolPath)) unlinkSync(spoolPath);
-      this.balancer.recordUsage(account.id, totalBytes);
-      return { accountId: account.id, driveFileId, size: totalBytes, etag };
     } catch (driveErr: any) {
-      // Fallback ke penyimpanan lokal VPS
-      if (fallbackCfg.maxMb > 0) {
-        const stats = this.getLocalFallbackStats();
-        const maxBytes = fallbackCfg.maxMb * 1024 * 1024;
-        if (stats.totalBytes + totalBytes > maxBytes) {
-          if (existsSync(spoolPath)) unlinkSync(spoolPath);
-          throw new Error(
-            `Google Drive gagal (${driveErr?.message}) & batas kuota fallback VPS (${fallbackCfg.maxMb} MB) penuh`
-          );
-        }
+      const errMsg = String(driveErr?.message || "");
+      if (errMsg === "XAmzContentSHA256Mismatch") {
+        throw driveErr;
       }
 
-      const localFileId = `${crypto.randomUUID()}.bin`;
-      const targetPath = this.resolveFallbackPath(localFileId);
-      renameSync(spoolPath, targetPath);
+      const layer2Cfg = getLayer2Config(this.db);
+      if (!layer2Cfg.enabled || params.body.locked) {
+        throw driveErr;
+      }
 
-      logger.warn(
-        "fallback",
-        `Drive gagal (${driveErr?.message || "unknown"}), menyimpan ${params.bucketName}/${params.objectKey} ke VPS (${localFileId})`
-      );
-      if (fallbackCfg.notifyOnFallback) {
-        void notifyWebhookIfEnabled(
-          this.db,
-          "fallback_used",
-          `Upload ${params.bucketName}/${params.objectKey} dialihkan ke penyimpanan VPS karena Google Drive gagal: ${driveErr?.message}`,
-          { bucket: params.bucketName, key: params.objectKey, size: totalBytes }
+      // 2. Failover ke External S3 Layer 2 Pool (Zero Local Disk Storage)
+      const candidates = this.db
+        .select()
+        .from(externalS3Providers)
+        .where(eq(externalS3Providers.status, "active"))
+        .orderBy(asc(externalS3Providers.priority), asc(externalS3Providers.storageUsage))
+        .all();
+
+      if (candidates.length === 0) {
+        throw new Error(
+          `Google Drive gagal (${errMsg}) & tidak ada provider S3 Layer 2 yang aktif`
         );
       }
 
-      return {
-        accountId: LOCAL_VPS_ACCOUNT_ID,
-        driveFileId: localFileId,
-        size: totalBytes,
-        etag,
-      };
+      const payloadBytes = new Uint8Array(await new Response(params.body).arrayBuffer());
+      const totalBytes = payloadBytes.byteLength;
+
+      if (params.expectedSha256) {
+        const actualSha = new Bun.CryptoHasher("sha256").update(payloadBytes).digest("hex");
+        if (actualSha !== params.expectedSha256.toLowerCase()) {
+          throw new Error("XAmzContentSHA256Mismatch");
+        }
+      }
+
+      const etag = new Bun.CryptoHasher("md5").update(payloadBytes).digest("hex");
+      const eligible = candidates.filter(
+        (p) => p.storageLimit === 0 || (p.storageUsage || 0) + totalBytes <= p.storageLimit
+      );
+
+      if (eligible.length === 0) {
+        throw new Error(
+          `Google Drive gagal (${errMsg}) & seluruh kuota provider S3 Layer 2 penuh`
+        );
+      }
+
+      let lastL2Err: unknown = null;
+      for (const provider of eligible) {
+        try {
+          const secretKey = await this.cipher.decrypt(provider.secretAccessKey);
+          const remoteKey = this.buildLayer2RemoteKey(
+            provider.prefix,
+            params.bucketName,
+            params.driveFileName
+          );
+          await ExternalS3Client.putObject(
+            provider,
+            secretKey,
+            remoteKey,
+            payloadBytes,
+            params.contentType
+          );
+
+          this.incrementLayer2Usage(provider.id, totalBytes);
+          logger.warn(
+            "layer2",
+            `Drive gagal (${errMsg || "unknown"}), menyimpan ${params.bucketName}/${params.objectKey} ke S3 Layer 2 '${provider.name}'`
+          );
+
+          if (layer2Cfg.notifyOnFallback) {
+            void notifyWebhookIfEnabled(
+              this.db,
+              "fallback_used",
+              `Upload ${params.bucketName}/${params.objectKey} dialihkan ke S3 Layer 2 (${provider.name}) karena Google Drive gagal: ${errMsg}`,
+              { bucket: params.bucketName, key: params.objectKey, size: totalBytes, provider: provider.name }
+            );
+          }
+
+          return {
+            accountId: toLayer2AccountId(provider.id),
+            driveFileId: remoteKey,
+            size: totalBytes,
+            etag,
+          };
+        } catch (l2Err: any) {
+          lastL2Err = l2Err;
+          this.db
+            .update(externalS3Providers)
+            .set({
+              lastError: String(l2Err?.message || "Upload Layer 2 gagal"),
+              updatedAt: new Date().toISOString(),
+            })
+            .where(eq(externalS3Providers.id, provider.id))
+            .run();
+        }
+      }
+
+      throw new Error(
+        `Google Drive gagal (${errMsg}) & seluruh provider S3 Layer 2 gagal (${(lastL2Err as Error)?.message || "unknown"})`
+      );
     }
   }
 
@@ -249,7 +284,7 @@ export class S3Engine {
     const bucket = this.db.select().from(buckets).where(eq(buckets.name, bucketName)).get();
     if (!bucket) throw new Error("NoSuchBucket");
 
-    const uploaded = await this.uploadWithDriveOrFallback({
+    const uploaded = await this.uploadWithDriveOrLayer2({
       bucketName,
       objectKey: key,
       driveFileName: key,
@@ -260,38 +295,43 @@ export class S3Engine {
 
     const now = new Date().toISOString();
 
-    // Update / Insert di DB
-    const existing = this.db
-      .select()
-      .from(objects)
-      .where(and(eq(objects.bucketId, bucket.id), eq(objects.objectKey, key)))
-      .get();
+    // Update / Insert di DB (dengan proteksi race & decrement kuota lama)
+    const upsertObject = () => {
+      const existing = this.db
+        .select()
+        .from(objects)
+        .where(and(eq(objects.bucketId, bucket.id), eq(objects.objectKey, key)))
+        .get();
 
-    if (existing) {
-      if (existing.isMultipart && existing.parts) {
-        const oldParts: ManifestPart[] = JSON.parse(existing.parts);
-        for (const p of oldParts) {
-          this.deleteDriveFile(p.accountId, p.driveFileId, key).catch(() => {});
+      if (existing) {
+        if (existing.isMultipart && existing.parts) {
+          const oldParts: ManifestPart[] = JSON.parse(existing.parts);
+          for (const p of oldParts) {
+            this.deleteDriveFile(p.accountId, p.driveFileId, key).catch(() => {});
+            this.decrementAccountUsage(p.accountId, p.size);
+          }
+        } else if (existing.driveFileId && existing.accountId) {
+          this.deleteDriveFile(existing.accountId, existing.driveFileId, key).catch(() => {});
+          this.decrementAccountUsage(existing.accountId, existing.size || 0);
         }
-      } else if (existing.driveFileId && existing.accountId) {
-        this.deleteDriveFile(existing.accountId, existing.driveFileId, key).catch(() => {});
+        this.db
+          .update(objects)
+          .set({
+            size: uploaded.size,
+            etag: uploaded.etag,
+            contentType,
+            metadata,
+            accountId: uploaded.accountId,
+            driveFileId: uploaded.driveFileId,
+            parts: null,
+            isMultipart: 0,
+            updatedAt: now,
+          })
+          .where(eq(objects.id, existing.id))
+          .run();
+        return;
       }
-      this.db
-        .update(objects)
-        .set({
-          size: uploaded.size,
-          etag: uploaded.etag,
-          contentType,
-          metadata,
-          accountId: uploaded.accountId,
-          driveFileId: uploaded.driveFileId,
-          parts: null,
-          isMultipart: 0,
-          updatedAt: now,
-        })
-        .where(eq(objects.id, existing.id))
-        .run();
-    } else {
+
       this.db
         .insert(objects)
         .values({
@@ -308,6 +348,16 @@ export class S3Engine {
           updatedAt: now,
         })
         .run();
+    };
+
+    try {
+      upsertObject();
+    } catch (err: any) {
+      if (String(err?.message || "").includes("UNIQUE")) {
+        upsertObject();
+      } else {
+        throw err;
+      }
     }
 
     return { etag: uploaded.etag, size: uploaded.size };
@@ -368,21 +418,20 @@ export class S3Engine {
           while (currentSliceIdx < slices.length) {
             if (!currentReader) {
               const slice = slices[currentSliceIdx];
-              if (slice.part.accountId === LOCAL_VPS_ACCOUNT_ID) {
-                const localFile = Bun.file(self.resolveFallbackPath(slice.part.driveFileId));
-                if (!(await localFile.exists())) {
-                  throw new Error("Part lokal fallback VPS tidak ditemukan");
+              if (isLayer2Account(slice.part.accountId)) {
+                const { provider, secretAccessKey } = await self.resolveLayer2Provider(
+                  slice.part.accountId
+                );
+                const partRes = await ExternalS3Client.getObject(
+                  provider,
+                  secretAccessKey,
+                  slice.part.driveFileId,
+                  slice.rangeHeader
+                );
+                if ((!partRes.ok && partRes.status !== 206) || !partRes.body) {
+                  throw new Error(`Gagal membaca part stream dari S3 Layer 2 (HTTP ${partRes.status})`);
                 }
-                if (slice.rangeHeader) {
-                  const m = slice.rangeHeader.match(/^bytes=(\d+)-(\d+)$/);
-                  if (m) {
-                    currentReader = localFile.slice(Number(m[1]), Number(m[2]) + 1).stream().getReader();
-                  } else {
-                    currentReader = localFile.stream().getReader();
-                  }
-                } else {
-                  currentReader = localFile.stream().getReader();
-                }
+                currentReader = partRes.body.getReader();
               } else {
                 const { accessToken } = await self.getAccountToken(slice.part.accountId);
                 const partRes = await DriveClient.downloadStream(
@@ -408,6 +457,12 @@ export class S3Engine {
             return;
           }
           controller.close();
+        },
+        cancel() {
+          if (currentReader) {
+            currentReader.cancel().catch(() => {});
+            currentReader = null;
+          }
         },
       });
 
@@ -436,33 +491,24 @@ export class S3Engine {
 
     if (!obj.driveFileId || !obj.accountId) throw new Error("ObjectFileCorrupted");
 
-    if (obj.accountId === LOCAL_VPS_ACCOUNT_ID) {
-      const localFile = Bun.file(this.resolveFallbackPath(obj.driveFileId));
-      if (!(await localFile.exists())) throw new Error("NoSuchKey");
-      const totalSize = obj.size || localFile.size;
-      const parsedRange = rangeHeader ? parseByteRange(rangeHeader, totalSize) : null;
-      const headers: Record<string, string> = {
-        "Content-Type": obj.contentType || "application/octet-stream",
-        ETag: `"${obj.etag}"`,
-        "Accept-Ranges": "bytes",
-      };
-      if (parsedRange) {
-        const contentLen = parsedRange.end - parsedRange.start + 1;
-        headers["Content-Range"] = `bytes ${parsedRange.start}-${parsedRange.end}/${totalSize}`;
-        headers["Content-Length"] = String(contentLen);
-        return {
-          obj,
-          response: new Response(localFile.slice(parsedRange.start, parsedRange.end + 1).stream(), {
-            status: 206,
-            headers,
-          }),
-        };
+    if (rangeHeader && (obj.size ?? 0) === 0) {
+      throw new Error("InvalidRange");
+    }
+
+    if (isLayer2Account(obj.accountId)) {
+      const { provider, secretAccessKey } = await this.resolveLayer2Provider(obj.accountId);
+      const extRes = await ExternalS3Client.getObject(
+        provider,
+        secretAccessKey,
+        obj.driveFileId,
+        rangeHeader
+      );
+      if (!extRes.ok && extRes.status !== 206) {
+        if (extRes.status === 416) throw new Error("InvalidRange");
+        if (extRes.status === 404) throw new Error("NoSuchKey");
+        throw new Error(`Gagal mengunduh file dari S3 Layer 2 (HTTP ${extRes.status})`);
       }
-      headers["Content-Length"] = String(totalSize);
-      return {
-        obj,
-        response: new Response(localFile.stream(), { status: 200, headers }),
-      };
+      return { obj, response: extRes };
     }
 
     const { accessToken } = await this.getAccountToken(obj.accountId);
@@ -507,7 +553,8 @@ export class S3Engine {
     srcBucketName: string,
     srcKey: string,
     dstBucketName: string,
-    dstKey: string
+    dstKey: string,
+    override?: { contentType?: string; metadata?: string }
   ): Promise<{ etag: string }> {
     const srcBucket = this.db.select().from(buckets).where(eq(buckets.name, srcBucketName)).get();
     if (!srcBucket) throw new Error("NoSuchBucket");
@@ -523,10 +570,21 @@ export class S3Engine {
 
     if (!srcObj) throw new Error("NoSuchKey");
 
-    // Hapus objek tujuan lama jika melakukan overwrite (menghindari duplikasi & mematuhi UNIQUE constraint)
-    if (srcBucket.id !== dstBucket.id || srcKey !== dstKey) {
-      await this.deleteObject(dstBucketName, dstKey);
-    } else {
+    const nextContentType = override?.contentType || srcObj.contentType || "application/octet-stream";
+    const nextMetadata = override?.metadata !== undefined ? override.metadata : srcObj.metadata;
+
+    if (srcBucket.id === dstBucket.id && srcKey === dstKey) {
+      if (override) {
+        this.db
+          .update(objects)
+          .set({
+            contentType: nextContentType,
+            metadata: nextMetadata,
+            updatedAt: new Date().toISOString(),
+          })
+          .where(eq(objects.id, srcObj.id))
+          .run();
+      }
       return { etag: srcObj.etag };
     }
 
@@ -534,42 +592,61 @@ export class S3Engine {
       const srcParts: ManifestPart[] = JSON.parse(srcObj.parts);
       const copiedParts: ManifestPart[] = [];
 
-      for (let idx = 0; idx < srcParts.length; idx++) {
-        const part = srcParts[idx];
-        if (part.accountId === LOCAL_VPS_ACCOUNT_ID) {
-          const srcPath = this.resolveFallbackPath(part.driveFileId);
-          const newLocalId = `${crypto.randomUUID()}.bin`;
-          copyFileSync(srcPath, this.resolveFallbackPath(newLocalId));
+      try {
+        for (let idx = 0; idx < srcParts.length; idx++) {
+          const part = srcParts[idx];
+          if (isLayer2Account(part.accountId)) {
+            const { provider, secretAccessKey } = await this.resolveLayer2Provider(part.accountId);
+            const newRemoteKey = this.buildLayer2RemoteKey(
+              provider.prefix,
+              dstBucketName,
+              `${dstKey}.part-${idx + 1}`
+            );
+            await ExternalS3Client.copyObject(
+              provider,
+              secretAccessKey,
+              part.driveFileId,
+              newRemoteKey
+            );
+            copiedParts.push({
+              accountId: part.accountId,
+              driveFileId: newRemoteKey,
+              size: part.size,
+              etag: part.etag,
+            });
+            this.incrementLayer2Usage(provider.id, part.size);
+            continue;
+          }
+          const { account, accessToken } = await this.getAccountToken(part.accountId);
+          const rootFolderId = account.folderId || "";
+          const targetFolderId = await DriveClient.ensureSubfolder(
+            accessToken,
+            dstBucketName,
+            rootFolderId
+          );
+          const newDriveFileId = await DriveClient.copyFile(
+            accessToken,
+            part.driveFileId,
+            `${dstKey}.part-${idx + 1}`,
+            targetFolderId || rootFolderId
+          );
           copiedParts.push({
-            accountId: LOCAL_VPS_ACCOUNT_ID,
-            driveFileId: newLocalId,
+            accountId: part.accountId,
+            driveFileId: newDriveFileId,
             size: part.size,
             etag: part.etag,
           });
-          continue;
+          this.balancer.recordUsage(part.accountId, part.size);
         }
-        const { account, accessToken } = await this.getAccountToken(part.accountId);
-        const rootFolderId = account.folderId || "";
-        const targetFolderId = await DriveClient.ensureSubfolder(
-          accessToken,
-          dstBucketName,
-          rootFolderId
-        );
-        const newDriveFileId = await DriveClient.copyFile(
-          accessToken,
-          part.driveFileId,
-          `${dstKey}.part-${idx + 1}`,
-          targetFolderId || rootFolderId
-        );
-        copiedParts.push({
-          accountId: part.accountId,
-          driveFileId: newDriveFileId,
-          size: part.size,
-          etag: part.etag,
-        });
-        this.balancer.recordUsage(part.accountId, part.size);
+      } catch (err) {
+        for (const cp of copiedParts) {
+          await this.deleteDriveFile(cp.accountId, cp.driveFileId, dstKey).catch(() => {});
+          this.decrementAccountUsage(cp.accountId, cp.size);
+        }
+        throw err;
       }
 
+      await this.deleteObject(dstBucketName, dstKey);
       const now = new Date().toISOString();
       this.db
         .insert(objects)
@@ -579,8 +656,8 @@ export class S3Engine {
           objectKey: dstKey,
           size: srcObj.size,
           etag: srcObj.etag,
-          contentType: srcObj.contentType,
-          metadata: srcObj.metadata,
+          contentType: nextContentType,
+          metadata: nextMetadata,
           parts: JSON.stringify(copiedParts),
           isMultipart: 1,
           createdAt: now,
@@ -590,10 +667,11 @@ export class S3Engine {
       return { etag: srcObj.etag };
     }
 
-    if (srcObj.accountId === LOCAL_VPS_ACCOUNT_ID && srcObj.driveFileId) {
-      const srcPath = this.resolveFallbackPath(srcObj.driveFileId);
-      const newLocalId = `${crypto.randomUUID()}.bin`;
-      copyFileSync(srcPath, this.resolveFallbackPath(newLocalId));
+    if (isLayer2Account(srcObj.accountId) && srcObj.driveFileId) {
+      const { provider, secretAccessKey } = await this.resolveLayer2Provider(srcObj.accountId!);
+      const newRemoteKey = this.buildLayer2RemoteKey(provider.prefix, dstBucketName, dstKey);
+      await ExternalS3Client.copyObject(provider, secretAccessKey, srcObj.driveFileId, newRemoteKey);
+      await this.deleteObject(dstBucketName, dstKey);
       const now = new Date().toISOString();
       this.db
         .insert(objects)
@@ -603,14 +681,15 @@ export class S3Engine {
           objectKey: dstKey,
           size: srcObj.size,
           etag: srcObj.etag,
-          contentType: srcObj.contentType,
-          metadata: srcObj.metadata,
-          accountId: LOCAL_VPS_ACCOUNT_ID,
-          driveFileId: newLocalId,
+          contentType: nextContentType,
+          metadata: nextMetadata,
+          accountId: srcObj.accountId,
+          driveFileId: newRemoteKey,
           createdAt: now,
           updatedAt: now,
         })
         .run();
+      this.incrementLayer2Usage(provider.id, srcObj.size || 0);
       return { etag: srcObj.etag };
     }
 
@@ -629,6 +708,7 @@ export class S3Engine {
       targetFolderId || rootFolderId
     );
 
+    await this.deleteObject(dstBucketName, dstKey);
     const now = new Date().toISOString();
     this.db
       .insert(objects)
@@ -638,8 +718,8 @@ export class S3Engine {
         objectKey: dstKey,
         size: srcObj.size,
         etag: srcObj.etag,
-        contentType: srcObj.contentType,
-        metadata: srcObj.metadata,
+        contentType: nextContentType,
+        metadata: nextMetadata,
         accountId: srcObj.accountId,
         driveFileId: newDriveFileId,
         createdAt: now,
@@ -661,8 +741,13 @@ export class S3Engine {
     return this.multipart.uploadPart(uploadId, partNumber, body, expectedSha256);
   }
 
-  completeMultipart(bucketName: string, key: string, uploadId: string) {
-    return this.multipart.complete(bucketName, key, uploadId, this.deleteObject.bind(this));
+  completeMultipart(
+    bucketName: string,
+    key: string,
+    uploadId: string,
+    requestedParts?: { partNumber: number; etag?: string }[]
+  ) {
+    return this.multipart.complete(bucketName, key, uploadId, this.deleteObject.bind(this), requestedParts);
   }
 
   abortMultipart(uploadId: string) {
@@ -683,12 +768,24 @@ export class S3Engine {
 
   private decrementAccountUsage(accountId: string, bytes: number) {
     if (bytes <= 0) return;
-    const acc = this.db.select().from(driveAccounts).where(eq(driveAccounts.id, accountId)).get();
-    if (!acc) return;
-    const nextUsage = Math.max(0, (acc.storageUsage || 0) - bytes);
+    if (isLayer2Account(accountId)) {
+      const providerId = extractLayer2ProviderId(accountId);
+      this.db
+        .update(externalS3Providers)
+        .set({
+          storageUsage: sql`max(0, coalesce(${externalS3Providers.storageUsage}, 0) - ${bytes})`,
+          updatedAt: new Date().toISOString(),
+        })
+        .where(eq(externalS3Providers.id, providerId))
+        .run();
+      return;
+    }
     this.db
       .update(driveAccounts)
-      .set({ storageUsage: nextUsage, updatedAt: new Date().toISOString() })
+      .set({
+        storageUsage: sql`max(0, coalesce(${driveAccounts.storageUsage}, 0) - ${bytes})`,
+        updatedAt: new Date().toISOString(),
+      })
       .where(eq(driveAccounts.id, accountId))
       .run();
   }
@@ -721,19 +818,14 @@ export class S3Engine {
   }
 
   private async deleteDriveFile(accountId: string, driveFileId: string, objectKey?: string) {
-    if (accountId === LOCAL_VPS_ACCOUNT_ID) {
-      try {
-        const localPath = this.resolveFallbackPath(driveFileId);
-        if (existsSync(localPath)) unlinkSync(localPath);
-      } catch {
-        // best effort local delete
-      }
-      return;
-    }
-
     try {
-      const { accessToken } = await this.getAccountToken(accountId);
-      await DriveClient.deleteFile(accessToken, driveFileId);
+      if (isLayer2Account(accountId)) {
+        const { provider, secretAccessKey } = await this.resolveLayer2Provider(accountId);
+        await ExternalS3Client.deleteObject(provider, secretAccessKey, driveFileId);
+      } else {
+        const { accessToken } = await this.getAccountToken(accountId);
+        await DriveClient.deleteFile(accessToken, driveFileId);
+      }
     } catch (err: any) {
       const now = new Date().toISOString();
       const errMsg = String(err?.message || "Delete failed");
@@ -796,6 +888,37 @@ export class S3Engine {
     let succeeded = 0;
 
     for (const item of pending) {
+      if (isLayer2Account(item.accountId)) {
+        const providerId = extractLayer2ProviderId(item.accountId);
+        const provider = this.db
+          .select()
+          .from(externalS3Providers)
+          .where(eq(externalS3Providers.id, providerId))
+          .get();
+        if (!provider) {
+          this.db.delete(pendingDriveDeletes).where(eq(pendingDriveDeletes.id, item.id)).run();
+          succeeded++;
+          continue;
+        }
+        try {
+          const secretKey = await this.cipher.decrypt(provider.secretAccessKey);
+          await ExternalS3Client.deleteObject(provider, secretKey, item.driveFileId);
+          this.db.delete(pendingDriveDeletes).where(eq(pendingDriveDeletes.id, item.id)).run();
+          succeeded++;
+        } catch (err: any) {
+          this.db
+            .update(pendingDriveDeletes)
+            .set({
+              attempts: item.attempts + 1,
+              lastError: String(err?.message || "Retry failed"),
+              updatedAt: new Date().toISOString(),
+            })
+            .where(eq(pendingDriveDeletes.id, item.id))
+            .run();
+        }
+        continue;
+      }
+
       const acc = this.db
         .select()
         .from(driveAccounts)
@@ -940,10 +1063,11 @@ export class S3Engine {
       if (obj.isMultipart && obj.parts) {
         try {
           const parsed: ManifestPart[] = JSON.parse(obj.parts);
-          const missingPart = parsed.find((p) =>
-            p.accountId === LOCAL_VPS_ACCOUNT_ID
-              ? !existsSync(this.resolveFallbackPath(p.driveFileId))
-              : scannedAccounts.has(p.accountId) && !foundInDrive.has(p.driveFileId)
+          const missingPart = parsed.find(
+            (p) =>
+              !isLayer2Account(p.accountId) &&
+              scannedAccounts.has(p.accountId) &&
+              !foundInDrive.has(p.driveFileId)
           );
           if (missingPart) {
             missingInDrive.push({
@@ -951,31 +1075,22 @@ export class S3Engine {
               bucketName: bName,
               key: obj.objectKey,
               driveFileId: missingPart.driveFileId,
-              accountEmail:
-                missingPart.accountId === LOCAL_VPS_ACCOUNT_ID
-                  ? "VPS Fallback (lokal)"
-                  : accountEmailMap.get(missingPart.accountId) || missingPart.accountId,
+              accountEmail: accountEmailMap.get(missingPart.accountId) || missingPart.accountId,
               size: obj.size,
             });
           }
         } catch {
           // ignore
         }
-      } else if (obj.accountId && obj.driveFileId) {
-        const isMissing =
-          obj.accountId === LOCAL_VPS_ACCOUNT_ID
-            ? !existsSync(this.resolveFallbackPath(obj.driveFileId))
-            : scannedAccounts.has(obj.accountId) && !foundInDrive.has(obj.driveFileId);
+      } else if (obj.accountId && obj.driveFileId && !isLayer2Account(obj.accountId)) {
+        const isMissing = scannedAccounts.has(obj.accountId) && !foundInDrive.has(obj.driveFileId);
         if (isMissing) {
           missingInDrive.push({
             objectId: obj.id,
             bucketName: bName,
             key: obj.objectKey,
             driveFileId: obj.driveFileId,
-            accountEmail:
-              obj.accountId === LOCAL_VPS_ACCOUNT_ID
-                ? "VPS Fallback (lokal)"
-                : accountEmailMap.get(obj.accountId) || obj.accountId,
+            accountEmail: accountEmailMap.get(obj.accountId) || obj.accountId,
             size: obj.size,
           });
         }
@@ -1004,6 +1119,18 @@ export class S3Engine {
     for (const objId of input.missingObjectIds || []) {
       const row = this.db.select().from(objects).where(eq(objects.id, objId)).get();
       if (row) {
+        if (row.isMultipart && row.parts) {
+          try {
+            const parts: ManifestPart[] = JSON.parse(row.parts);
+            for (const p of parts) {
+              this.decrementAccountUsage(p.accountId, p.size);
+            }
+          } catch {
+            // abaikan manifest korup
+          }
+        } else if (row.accountId) {
+          this.decrementAccountUsage(row.accountId, row.size || 0);
+        }
         this.db.delete(objects).where(eq(objects.id, objId)).run();
         removedDbObjects++;
       }
@@ -1022,10 +1149,19 @@ export class S3Engine {
     return { removedDbObjects, deletedDriveFiles };
   }
 
-  getLocalFallbackStats(): {
+  getLayer2Stats(): {
     objectsCount: number;
     totalBytes: number;
-    items: { id: string; bucketName: string; key: string; size: number; isMultipart: boolean; updatedAt: string }[];
+    activeProvidersCount: number;
+    items: {
+      id: string;
+      bucketName: string;
+      key: string;
+      size: number;
+      isMultipart: boolean;
+      providerName: string;
+      updatedAt: string;
+    }[];
   } {
     const bucketMap = new Map(
       this.db
@@ -1034,52 +1170,70 @@ export class S3Engine {
         .all()
         .map((b) => [b.id, b.name])
     );
+    const providers = this.db.select().from(externalS3Providers).all();
+    const providerNameMap = new Map(providers.map((p) => [p.id, p.name]));
+    const activeProvidersCount = providers.filter((p) => p.status === "active").length;
 
-    const singleFallback = this.db
+    const singleLayer2 = this.db
       .select()
       .from(objects)
-      .where(eq(objects.accountId, LOCAL_VPS_ACCOUNT_ID))
+      .where(sql`${objects.accountId} LIKE ${`${LAYER2_ACCOUNT_PREFIX}%`}`)
       .all();
 
     const multipartCandidates = this.db
       .select()
       .from(objects)
-      .where(and(eq(objects.isMultipart, 1), sql`${objects.parts} LIKE ${`%${LOCAL_VPS_ACCOUNT_ID}%`}`))
+      .where(and(eq(objects.isMultipart, 1), sql`${objects.parts} LIKE ${`%${LAYER2_ACCOUNT_PREFIX}%`}`))
       .all();
 
     let totalBytes = 0;
-    const items: { id: string; bucketName: string; key: string; size: number; isMultipart: boolean; updatedAt: string }[] = [];
+    const items: {
+      id: string;
+      bucketName: string;
+      key: string;
+      size: number;
+      isMultipart: boolean;
+      providerName: string;
+      updatedAt: string;
+    }[] = [];
 
-    for (const obj of singleFallback) {
+    for (const obj of singleLayer2) {
       totalBytes += obj.size || 0;
+      const pid = extractLayer2ProviderId(obj.accountId || "");
       items.push({
         id: obj.id,
         bucketName: bucketMap.get(obj.bucketId) || "(unknown)",
         key: obj.objectKey,
         size: obj.size || 0,
         isMultipart: false,
+        providerName: providerNameMap.get(pid) || pid,
         updatedAt: obj.updatedAt,
       });
     }
 
     for (const obj of multipartCandidates) {
-      let localPartBytes = 0;
+      let l2Bytes = 0;
+      let firstPid = "";
       try {
         const parts: ManifestPart[] = JSON.parse(obj.parts || "[]");
         for (const p of parts) {
-          if (p.accountId === LOCAL_VPS_ACCOUNT_ID) localPartBytes += p.size || 0;
+          if (isLayer2Account(p.accountId)) {
+            l2Bytes += p.size || 0;
+            if (!firstPid) firstPid = extractLayer2ProviderId(p.accountId);
+          }
         }
       } catch {
         // ignore
       }
-      if (localPartBytes > 0) {
-        totalBytes += localPartBytes;
+      if (l2Bytes > 0) {
+        totalBytes += l2Bytes;
         items.push({
           id: obj.id,
           bucketName: bucketMap.get(obj.bucketId) || "(unknown)",
           key: obj.objectKey,
-          size: localPartBytes,
+          size: l2Bytes,
           isMultipart: true,
+          providerName: providerNameMap.get(firstPid) || firstPid,
           updatedAt: obj.updatedAt,
         });
       }
@@ -1088,11 +1242,12 @@ export class S3Engine {
     return {
       objectsCount: items.length,
       totalBytes,
+      activeProvidersCount,
       items,
     };
   }
 
-  async syncLocalFallbackToDrive(): Promise<{ migrated: number; failed: number; remaining: number }> {
+  async syncLayer2ToDrive(): Promise<{ migrated: number; failed: number; remaining: number }> {
     const bucketMap = new Map(
       this.db
         .select()
@@ -1101,36 +1256,44 @@ export class S3Engine {
         .map((b) => [b.id, b.name])
     );
 
-    const singleFallback = this.db
+    const singleLayer2 = this.db
       .select()
       .from(objects)
-      .where(eq(objects.accountId, LOCAL_VPS_ACCOUNT_ID))
+      .where(sql`${objects.accountId} LIKE ${`${LAYER2_ACCOUNT_PREFIX}%`}`)
       .all();
 
     let migrated = 0;
     let failed = 0;
 
-    for (const obj of singleFallback) {
-      if (!obj.driveFileId) continue;
+    for (const obj of singleLayer2) {
+      if (!obj.driveFileId || !obj.accountId) continue;
       const bucketName = bucketMap.get(obj.bucketId);
       if (!bucketName) continue;
-      const localPath = this.resolveFallbackPath(obj.driveFileId);
-      if (!existsSync(localPath)) {
-        failed++;
-        continue;
-      }
 
       try {
+        const { provider, secretAccessKey } = await this.resolveLayer2Provider(obj.accountId);
         const { account, accessToken } = await this.balancer.pickAccount(obj.objectKey);
         const rootFolderId = account.folderId || "";
         const bucketFolderId = await DriveClient.ensureSubfolder(accessToken, bucketName, rootFolderId);
-        const newDriveFileId = await DriveClient.uploadStream(
+        const uploadUrl = await DriveClient.initiateResumableUpload(
           accessToken,
           bucketFolderId || rootFolderId,
-          obj.objectKey,
-          obj.contentType || "application/octet-stream",
-          Bun.file(localPath).stream()
+          obj.objectKey
         );
+
+        const extRes = await ExternalS3Client.getObject(provider, secretAccessKey, obj.driveFileId);
+        if (!extRes.ok || !extRes.body) {
+          throw new Error(`External S3 GET gagal (HTTP ${extRes.status})`);
+        }
+
+        const newDriveFileId = await DriveClient.putResumableStream(
+          uploadUrl,
+          obj.contentType || "application/octet-stream",
+          extRes.body
+        );
+
+        const oldAccountId = obj.accountId;
+        const oldRemoteKey = obj.driveFileId;
 
         this.db
           .update(objects)
@@ -1143,7 +1306,8 @@ export class S3Engine {
           .run();
 
         this.balancer.recordUsage(account.id, obj.size || 0);
-        if (existsSync(localPath)) unlinkSync(localPath);
+        await ExternalS3Client.deleteObject(provider, secretAccessKey, oldRemoteKey).catch(() => {});
+        this.decrementAccountUsage(oldAccountId, obj.size || 0);
         migrated++;
       } catch {
         failed++;
@@ -1153,7 +1317,7 @@ export class S3Engine {
     const multipartCandidates = this.db
       .select()
       .from(objects)
-      .where(and(eq(objects.isMultipart, 1), sql`${objects.parts} LIKE ${`%${LOCAL_VPS_ACCOUNT_ID}%`}`))
+      .where(and(eq(objects.isMultipart, 1), sql`${objects.parts} LIKE ${`%${LAYER2_ACCOUNT_PREFIX}%`}`))
       .all();
 
     for (const obj of multipartCandidates) {
@@ -1170,30 +1334,40 @@ export class S3Engine {
       let objFailed = false;
       for (let i = 0; i < parts.length; i++) {
         const p = parts[i];
-        if (p.accountId !== LOCAL_VPS_ACCOUNT_ID) continue;
-        const localPath = this.resolveFallbackPath(p.driveFileId);
-        if (!existsSync(localPath)) {
-          objFailed = true;
-          continue;
-        }
+        if (!isLayer2Account(p.accountId)) continue;
         try {
+          const { provider, secretAccessKey } = await this.resolveLayer2Provider(p.accountId);
           const { account, accessToken } = await this.balancer.pickAccount(obj.objectKey);
           const rootFolderId = account.folderId || "";
           const bucketFolderId = await DriveClient.ensureSubfolder(accessToken, bucketName, rootFolderId);
-          const newDriveFileId = await DriveClient.uploadStream(
+          const uploadUrl = await DriveClient.initiateResumableUpload(
             accessToken,
             bucketFolderId || rootFolderId,
-            `${obj.objectKey}.part-${i + 1}`,
-            "application/octet-stream",
-            Bun.file(localPath).stream()
+            `${obj.objectKey}.part-${i + 1}`
           );
+
+          const extRes = await ExternalS3Client.getObject(provider, secretAccessKey, p.driveFileId);
+          if (!extRes.ok || !extRes.body) {
+            throw new Error(`External S3 GET part gagal (HTTP ${extRes.status})`);
+          }
+
+          const newDriveFileId = await DriveClient.putResumableStream(
+            uploadUrl,
+            "application/octet-stream",
+            extRes.body
+          );
+
+          const oldAccountId = p.accountId;
+          const oldRemoteKey = p.driveFileId;
+
           parts[i] = {
             ...p,
             accountId: account.id,
             driveFileId: newDriveFileId,
           };
           this.balancer.recordUsage(account.id, p.size || 0);
-          if (existsSync(localPath)) unlinkSync(localPath);
+          await ExternalS3Client.deleteObject(provider, secretAccessKey, oldRemoteKey).catch(() => {});
+          this.decrementAccountUsage(oldAccountId, p.size || 0);
           changed = true;
         } catch {
           objFailed = true;
@@ -1215,7 +1389,7 @@ export class S3Engine {
       else if (objFailed) failed++;
     }
 
-    const remaining = this.getLocalFallbackStats().objectsCount;
+    const remaining = this.getLayer2Stats().objectsCount;
     return { migrated, failed, remaining };
   }
 }

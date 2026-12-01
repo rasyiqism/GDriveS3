@@ -131,4 +131,27 @@ describe("AWS Signature V4", () => {
     const isValid = await verifySigV4(req, parsed!, secretKey);
     expect(isValid).toBe(true);
   });
+
+  it("should reject stale or skewed non-presigned x-amz-date and malformed Credential", async () => {
+    const badCredReq = new Request("http://localhost:9000/my-bucket/test.txt", {
+      headers: {
+        Authorization: `AWS4-HMAC-SHA256 Credential=${accessKeyId}/20261124/us-east-1/s3/wrong_suffix, SignedHeaders=host;x-amz-date, Signature=${"0".repeat(64)}`,
+        "x-amz-date": "20261124T120000Z",
+      },
+    });
+    expect(parseSigV4(badCredReq)).toBeNull();
+
+    const oldDate = new Date(Date.now() - 60 * 60 * 1000).toISOString().replace(/[:-]|\.\d{3}/g, "");
+    const dateStamp = oldDate.slice(0, 8);
+    const staleReq = new Request("http://localhost:9000/my-bucket/test.txt", {
+      headers: {
+        host: "localhost:9000",
+        "x-amz-date": oldDate,
+        Authorization: `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${dateStamp}/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=${"a".repeat(64)}`,
+      },
+    });
+    const parsed = parseSigV4(staleReq);
+    expect(parsed).not.toBeNull();
+    expect(await verifySigV4(staleReq, parsed!, secretKey)).toBe(false);
+  });
 });

@@ -37,6 +37,11 @@ const router = createRouter({
           component: () => import("../views/AccountsView.vue"),
         },
         {
+          path: "layer2",
+          name: "layer2",
+          component: () => import("../views/Layer2View.vue"),
+        },
+        {
           path: "keys",
           name: "keys",
           component: () => import("../views/KeysView.vue"),

@@ -22,8 +22,15 @@ export function parseSigV4(req: Request): ParsedCredential | null {
 
     if (!credMatch || !signedHeadersMatch || !sigMatch) return null;
 
-    const [accessKeyId, date, region, service] = credMatch[1].split("/");
-    const signedHeaders = signedHeadersMatch[1].split(";");
+    const credParts = credMatch[1].split("/");
+    if (credParts.length !== 5 || credParts[4] !== "aws4_request") return null;
+    const [accessKeyId, date, region, service] = credParts;
+    if (!accessKeyId || !date || !region || !service) return null;
+    const signedHeaders = signedHeadersMatch[1]
+      .split(";")
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean);
+    if (signedHeaders.length === 0) return null;
     const signature = sigMatch[1];
 
     return {
@@ -45,8 +52,15 @@ export function parseSigV4(req: Request): ParsedCredential | null {
 
     if (!credParam || !signedHeadersParam || !signature) return null;
 
-    const [accessKeyId, date, region, service] = credParam.split("/");
-    const signedHeaders = signedHeadersParam.split(";");
+    const credParts = credParam.split("/");
+    if (credParts.length !== 5 || credParts[4] !== "aws4_request") return null;
+    const [accessKeyId, date, region, service] = credParts;
+    if (!accessKeyId || !date || !region || !service) return null;
+    const signedHeaders = signedHeadersParam
+      .split(";")
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean);
+    if (signedHeaders.length === 0) return null;
 
     return {
       accessKeyId,
@@ -92,44 +106,49 @@ export async function verifySigV4(
 ): Promise<boolean> {
   const url = new URL(req.url);
 
-  // 0. Validasi masa berlaku presigned URL (X-Amz-Date + X-Amz-Expires)
+  // 0. Validasi timestamp untuk presigned maupun non-presigned request
   const amzDate = cred.isPresigned
     ? url.searchParams.get("X-Amz-Date") || ""
     : req.headers.get("x-amz-date") || "";
+  const issuedMs = parseAmzDateMs(amzDate);
+  if (issuedMs === null || amzDate.slice(0, 8) !== cred.date) {
+    return false;
+  }
 
   if (cred.isPresigned) {
-    const issuedMs = parseAmzDateMs(amzDate);
     const expiresRaw = url.searchParams.get("X-Amz-Expires");
     const expiresSec = expiresRaw ? Number(expiresRaw) : NaN;
-    if (
-      issuedMs === null ||
-      !Number.isFinite(expiresSec) ||
-      expiresSec < 1 ||
-      expiresSec > 604800
-    ) {
+    if (!Number.isFinite(expiresSec) || expiresSec < 1 || expiresSec > 604800) {
       return false;
     }
     if (Date.now() > issuedMs + expiresSec * 1000) {
       return false;
     }
+  } else {
+    // Batasi clock skew / replay window hingga ±15 menit untuk request Authorization standar
+    if (Math.abs(Date.now() - issuedMs) > 15 * 60 * 1000) {
+      return false;
+    }
   }
 
-  // 1. Canonical Headers
-  const canonicalHeaders = cred.signedHeaders
-    .map((h) => {
-      const lower = h.toLowerCase();
-      const val = lower === "host" ? (url.host) : (req.headers.get(h) || "");
-      return `${lower}:${val.trim()}\n`;
+  // 1. Canonical Headers (urutan & lowercase sesuai signedHeaders yang sudah dinormalisasi)
+  const sortedHeaders = [...cred.signedHeaders].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const canonicalHeaders = sortedHeaders
+    .map((lower) => {
+      const val = lower === "host" ? url.host : req.headers.get(lower) || "";
+      return `${lower}:${val.trim().replace(/\s+/g, " ")}\n`;
     })
     .join("");
 
-  // 2. Canonical Query String
+  // 2. Canonical Query String (code-point sort + value tie-breaker)
   const queryParams: [string, string][] = [];
   for (const [k, v] of url.searchParams.entries()) {
     if (cred.isPresigned && k === "X-Amz-Signature") continue;
     queryParams.push([encodeRfc3986(k), encodeRfc3986(v)]);
   }
-  queryParams.sort(([a], [b]) => a.localeCompare(b));
+  queryParams.sort(([ak, av], [bk, bv]) =>
+    ak < bk ? -1 : ak > bk ? 1 : av < bv ? -1 : av > bv ? 1 : 0
+  );
   const canonicalQuery = queryParams.map(([k, v]) => `${k}=${v}`).join("&");
 
   // 3. Payload Hash
@@ -144,7 +163,7 @@ export async function verifySigV4(
     encodeCanonicalPath(url.pathname),
     canonicalQuery,
     canonicalHeaders,
-    cred.signedHeaders.join(";"),
+    sortedHeaders.join(";"),
     payloadHash,
   ].join("\n");
 
@@ -233,7 +252,9 @@ export async function generatePresignedUrl({
   for (const [k, v] of targetUrl.searchParams.entries()) {
     queryParams.push([encodeRfc3986(k), encodeRfc3986(v)]);
   }
-  queryParams.sort(([a], [b]) => a.localeCompare(b));
+  queryParams.sort(([ak, av], [bk, bv]) =>
+    ak < bk ? -1 : ak > bk ? 1 : av < bv ? -1 : av > bv ? 1 : 0
+  );
   const canonicalQuery = queryParams.map(([k, v]) => `${k}=${v}`).join("&");
 
   // Canonical Request

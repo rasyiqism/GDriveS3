@@ -78,6 +78,7 @@ export class DriveClient {
         }
         if (RETRYABLE_STATUSES.has(res.status) && attempt < maxRetries) {
           telemetry.retryAttempts++;
+          await res.body?.cancel().catch(() => {});
           const waitMs = computeBackoffMs(attempt, res.headers.get("retry-after"));
           await new Promise((r) => setTimeout(r, waitMs));
           continue;
@@ -160,6 +161,7 @@ export class DriveClient {
   }
 
   private static subfolderCache = new Map<string, { id: string; expiresAt: number }>();
+  private static inFlightSubfolders = new Map<string, Promise<string>>();
 
   static async ensureSubfolder(
     accessToken: string,
@@ -173,15 +175,24 @@ export class DriveClient {
       return cached.id;
     }
 
-    const safeName = escapeDriveQuery(subfolderName);
-    const safeParent = escapeDriveQuery(parentFolderId);
-    const q = `name = '${safeName}' and '${safeParent}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
-    const listRes = await this.fetchWithRetry(
-      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)`,
-      { headers: { Authorization: `Bearer ${accessToken}` } }
-    );
+    const inFlight = this.inFlightSubfolders.get(cacheKey);
+    if (inFlight) {
+      return inFlight;
+    }
 
-    if (listRes.ok) {
+    const promise = (async () => {
+      const safeName = escapeDriveQuery(subfolderName);
+      const safeParent = escapeDriveQuery(parentFolderId);
+      const q = `name = '${safeName}' and '${safeParent}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
+      const listRes = await this.fetchWithRetry(
+        `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id,name)`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+
+      if (!listRes.ok) {
+        throw new Error(`Gagal memeriksa folder bucket ${subfolderName}: ${await listRes.text()}`);
+      }
+
       const data = (await listRes.json()) as { files?: { id: string }[] };
       if (data.files && data.files.length > 0) {
         this.subfolderCache.set(cacheKey, {
@@ -190,31 +201,38 @@ export class DriveClient {
         });
         return data.files[0].id;
       }
-    }
 
-    // Buat subfolder untuk bucket di dalam folder induk GDriveS3
-    const createRes = await this.fetchWithRetry("https://www.googleapis.com/drive/v3/files?fields=id", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        name: subfolderName,
-        mimeType: "application/vnd.google-apps.folder",
-        parents: [parentFolderId],
-      }),
-    });
+      // Buat subfolder untuk bucket di dalam folder induk GDriveS3
+      const createRes = await this.fetchWithRetry("https://www.googleapis.com/drive/v3/files?fields=id", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: subfolderName,
+          mimeType: "application/vnd.google-apps.folder",
+          parents: [parentFolderId],
+        }),
+      });
 
-    if (!createRes.ok) {
-      throw new Error(`Gagal membuat folder bucket ${subfolderName}: ${await createRes.text()}`);
+      if (!createRes.ok) {
+        throw new Error(`Gagal membuat folder bucket ${subfolderName}: ${await createRes.text()}`);
+      }
+      const created = (await createRes.json()) as { id: string };
+      this.subfolderCache.set(cacheKey, {
+        id: created.id,
+        expiresAt: Date.now() + SUBFOLDER_CACHE_TTL_MS,
+      });
+      return created.id;
+    })();
+
+    this.inFlightSubfolders.set(cacheKey, promise);
+    try {
+      return await promise;
+    } finally {
+      this.inFlightSubfolders.delete(cacheKey);
     }
-    const created = (await createRes.json()) as { id: string };
-    this.subfolderCache.set(cacheKey, {
-      id: created.id,
-      expiresAt: Date.now() + SUBFOLDER_CACHE_TTL_MS,
-    });
-    return created.id;
   }
 
   static async listFolderFiles(
@@ -258,14 +276,11 @@ export class DriveClient {
     return results;
   }
 
-  static async uploadStream(
+  static async initiateResumableUpload(
     accessToken: string,
     folderId: string,
-    name: string,
-    contentType: string,
-    stream: ReadableStream
+    name: string
   ): Promise<string> {
-    // 1. Inisiasi Resumable Upload (dengan retry/backoff)
     const initRes = await this.fetchWithRetry(
       "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable",
       {
@@ -281,12 +296,18 @@ export class DriveClient {
       }
     );
 
-    const uploadUrl = initRes.headers.get("Location");
+    const uploadUrl = initRes.ok ? initRes.headers.get("Location") : null;
     if (!uploadUrl) {
       throw new Error(`Gagal menginisiasi upload resumable Drive: ${await initRes.text()}`);
     }
+    return uploadUrl;
+  }
 
-    // 2. Pipe Stream langsung ke Google Drive
+  static async putResumableStream(
+    uploadUrl: string,
+    contentType: string,
+    stream: ReadableStream
+  ): Promise<string> {
     telemetry.totalRequests++;
     const uploadRes = await fetch(uploadUrl, {
       method: "PUT",
@@ -310,6 +331,17 @@ export class DriveClient {
     return result.id;
   }
 
+  static async uploadStream(
+    accessToken: string,
+    folderId: string,
+    name: string,
+    contentType: string,
+    stream: ReadableStream
+  ): Promise<string> {
+    const uploadUrl = await this.initiateResumableUpload(accessToken, folderId, name);
+    return this.putResumableStream(uploadUrl, contentType, stream);
+  }
+
   static async downloadStream(
     accessToken: string,
     fileId: string,
@@ -323,16 +355,19 @@ export class DriveClient {
     }
 
     return this.fetchWithRetry(
-      `https://www.googleapis.com/drive/v3/files/${fileId}?alt=media&acknowledgeAbuse=true`,
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&acknowledgeAbuse=true`,
       { headers }
     );
   }
 
   static async deleteFile(accessToken: string, fileId: string): Promise<void> {
-    const res = await this.fetchWithRetry(`https://www.googleapis.com/drive/v3/files/${fileId}`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
+    const res = await this.fetchWithRetry(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
     if (!res.ok && res.status !== 404) {
       throw new Error(`Gagal menghapus file Drive (${res.status}): ${await res.text()}`);
     }
@@ -345,7 +380,7 @@ export class DriveClient {
     folderId?: string
   ): Promise<string> {
     const res = await this.fetchWithRetry(
-      `https://www.googleapis.com/drive/v3/files/${sourceFileId}/copy?fields=id`,
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(sourceFileId)}/copy?fields=id`,
       {
         method: "POST",
         headers: {

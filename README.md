@@ -1,7 +1,8 @@
 # GDriveS3
 
 > **S3-Compatible Object Storage over Google Drive.**  
-> Built with **Bun + ElysiaJS + Drizzle ORM (`bun:sqlite`)**, and a **Vue 3 + Vite + Tailwind CSS v4** Admin Panel.
+> Built with **Bun + ElysiaJS + Drizzle ORM (`bun:sqlite`)**, and a **Vue 3 + Vite + Tailwind CSS v4** Admin Panel.  
+> Documentation: **[https://gdrives3.crediblemark.com/](https://gdrives3.crediblemark.com/)**
 
 ---
 
@@ -11,7 +12,26 @@
 - **Google Drive Storage Pool**: Combine multiple Google Drive accounts into a single storage pool with load-balancing strategies (*Round Robin*, *Least Used*, *Fill First*, *Hash Key*) and clean folder mapping under `GDriveS3/<bucket>/`.
 - **Zero Local Object Storage**: Files are streamed directly to Google Drive API v3 via resumable uploads; only metadata is stored in local SQLite (`gdrives3-data/gdrives3.db`).
 - **Encrypted at Rest**: OAuth refresh tokens and S3 Secret Access Keys are encrypted in SQLite using **AES-256-GCM**.
-- **Admin Web Panel (`:8787`)**: File Manager with virtual folder navigation, file previews, *sliced multipart upload* (>10 MB), optional client-side image optimization, 1-click Presigned URL generator, webhook alerts, dynamic S3 CORS settings, and account quota monitoring.
+- **Admin Web Panel (`:8787`)**: File Manager with virtual folder navigation, file previews, *sliced multipart upload* (>10 MB), optional client-side image optimization, 1-click Presigned URL generator, webhook alerts, dynamic S3 CORS settings, Layer 2 External S3 Pool management, and account quota monitoring.
+
+---
+
+## Screenshots
+
+### Dashboard & Balancing Strategy
+![GDriveS3 Dashboard](docs/public/screenshots/dashboard.jpg)
+
+### File Manager
+![GDriveS3 File Manager](docs/public/screenshots/file-manager.png)
+
+### Google Drive Pool
+![Google Drive Pool](docs/public/screenshots/drive-pool.png)
+
+### Layer 2 External S3 Pool
+![Layer 2 S3 Pool](docs/public/screenshots/layer2-pool.png)
+
+### S3 Access Keys
+![S3 Access Keys](docs/public/screenshots/access-keys.png)
 
 ---
 
@@ -104,7 +124,7 @@ aws s3 ls s3://my-bucket/ --endpoint-url http://localhost:9000
 GDriveS3 is built for **personal/team backups, media archives, and homelab storage** over Google Drive. Keep these architectural boundaries in mind before deploying:
 
 - **Google Drive API Limits & Double-Hop Proxy**: All object transfers stream through the GDriveS3 server and are subject to Google Drive's API rate limits and 750 GB/day per-account upload cap. Built-in exponential backoff retries `429`/`5xx` responses, and Drive telemetry is exposed on the Dashboard.
-- **VPS Local Fallback Storage**: When Google Drive uploads fail (quota exceeded, rate limit, revoked token, or empty pool), GDriveS3 can automatically spool and store uploads locally under `<dataDir>/vps-fallback/` (with configurable MB limit) and migrate them back to Google Drive automatically or on demand from the Settings panel.
+- **External S3 Layer 2 Pool (Zero Local Storage)**: When Google Drive uploads fail (quota exceeded, rate limit, revoked token, or empty pool), GDriveS3 can automatically failover to a prioritized pool of free/external S3-compatible providers (Cloudflare R2, Backblaze B2, Storj, Supabase S3, MinIO) with zero local VPS disk storage and migrate them back to Google Drive automatically or on demand from the Settings panel.
 - **Single-Node SQLite State**: Bucket/object metadata and multipart manifests live in local SQLite (`gdrives3.db`). Always back up both `gdrives3.db` (via the 1-click Snapshot button in Settings) and `GDRIVES3_ENCRYPTION_KEY` / `.enckey`.
 - **Google OAuth Testing Mode Expiry**: Unverified Google Cloud OAuth apps in *Testing* mode expire refresh tokens every 7 days. Switch your consent screen to *In Production* (or *Internal* for Workspace) for long-running pools.
 - **S3 Subset**: Uses **Path-Style** addressing (`forcePathStyle: true`) and supports scoped per-bucket/read-only Access Keys, but does not implement virtual-hosted-style buckets, object versioning, ACLs, or Presigned POST.

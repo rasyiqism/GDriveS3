@@ -20,11 +20,7 @@ import {
   saveS3CorsConfig,
   type S3CorsConfig,
 } from "../core/corsConfig";
-import {
-  getLocalFallbackConfig,
-  saveLocalFallbackConfig,
-  type LocalFallbackConfig,
-} from "../core/fallbackConfig";
+import { getLayer2Config } from "../core/layer2Config";
 import { resolveS3Endpoint } from "../core/config";
 
 export function createSettingsRoutes(
@@ -52,8 +48,8 @@ export function createSettingsRoutes(
 
     const totalStorageLimit = accounts.reduce((acc, a) => acc + (a.storageLimit || 0), 0);
     const totalStorageUsage = accounts.reduce((acc, a) => acc + (a.storageUsage || 0), 0);
-    const fallbackStats = engine.getLocalFallbackStats();
-    const fallbackConfig = getLocalFallbackConfig(db);
+    const layer2Stats = engine.getLayer2Stats();
+    const layer2Config = getLayer2Config(db);
 
     return {
       accountsCount: accounts.length,
@@ -63,10 +59,12 @@ export function createSettingsRoutes(
       totalStorageUsage,
       totalObjectBytes: Number(objAggRow?.totalBytes || 0),
       pendingDeletesCount: Number(pendingDeletesRow?.count || 0),
-      localFallbackCount: fallbackStats.objectsCount,
-      localFallbackBytes: fallbackStats.totalBytes,
-      localFallbackEnabled: fallbackConfig.enabled,
+      layer2Count: layer2Stats.objectsCount,
+      layer2Bytes: layer2Stats.totalBytes,
+      layer2Enabled: layer2Config.enabled,
+      layer2ProvidersCount: layer2Stats.activeProvidersCount,
       driveTelemetry: DriveClient.getTelemetry(),
+      s3Port: opts?.s3Port || Number(process.env.GDRIVES3_S3_PORT || 9000),
       s3Endpoint: resolveS3Endpoint(request, opts?.s3PublicUrl, opts?.s3Port),
       accounts: accounts.map((a) => ({
         id: a.id,
@@ -103,45 +101,37 @@ export function createSettingsRoutes(
     return { success: true, ...res };
   });
 
-  // VPS Fallback Storage Config, Stats & Sync to Drive
-  router.get("/storage/fallback", async () => {
-    return {
-      config: getLocalFallbackConfig(db),
-      stats: engine.getLocalFallbackStats(),
-    };
-  });
-
-  router.put("/settings/fallback", async ({ body }) => {
-    const payload = (body as Partial<LocalFallbackConfig>) || {};
-    const current = getLocalFallbackConfig(db);
-    const next: LocalFallbackConfig = {
-      enabled: payload.enabled !== undefined ? Boolean(payload.enabled) : current.enabled,
-      maxMb: payload.maxMb !== undefined ? Math.max(0, Math.floor(Number(payload.maxMb) || 0)) : current.maxMb,
-      autoSyncToDrive:
-        payload.autoSyncToDrive !== undefined ? Boolean(payload.autoSyncToDrive) : current.autoSyncToDrive,
-      notifyOnFallback:
-        payload.notifyOnFallback !== undefined ? Boolean(payload.notifyOnFallback) : current.notifyOnFallback,
-    };
-    saveLocalFallbackConfig(db, next);
-    return { success: true, config: next };
-  });
-
-  router.post("/storage/fallback/sync", async () => {
-    const res = await engine.syncLocalFallbackToDrive();
-    return { success: true, ...res };
-  });
-
   // Drive <-> SQLite Audit & Reconcile
   router.post("/storage/audit", async () => {
     return engine.auditDrivePool();
   });
 
-  router.post("/storage/audit/cleanup", async ({ body }) => {
+  router.post("/storage/audit/cleanup", async ({ body, set }) => {
     const payload = (body as {
-      missingObjectIds?: string[];
-      orphanItems?: { accountId: string; driveFileId: string }[];
+      missingObjectIds?: unknown;
+      orphanItems?: unknown;
     }) || {};
-    const res = await engine.cleanupAudit(payload);
+    if (
+      (payload.missingObjectIds !== undefined && !Array.isArray(payload.missingObjectIds)) ||
+      (payload.orphanItems !== undefined && !Array.isArray(payload.orphanItems))
+    ) {
+      set.status = 400;
+      return { error: "missingObjectIds dan orphanItems harus berupa array" };
+    }
+    const missingObjectIds = Array.isArray(payload.missingObjectIds)
+      ? payload.missingObjectIds.filter((id): id is string => typeof id === "string")
+      : undefined;
+    const orphanItems = Array.isArray(payload.orphanItems)
+      ? payload.orphanItems.filter(
+          (item): item is { accountId: string; driveFileId: string } =>
+            Boolean(item) &&
+            typeof item === "object" &&
+            typeof (item as any).accountId === "string" &&
+            typeof (item as any).driveFileId === "string"
+        )
+      : undefined;
+
+    const res = await engine.cleanupAudit({ missingObjectIds, orphanItems });
     return { success: true, ...res };
   });
 
@@ -214,7 +204,10 @@ export function createSettingsRoutes(
       }
     }
 
-    const threshold = Math.min(99, Math.max(10, Number(payload.thresholdPercent || 85)));
+    const rawThreshold = Number(payload.thresholdPercent);
+    const threshold = Number.isFinite(rawThreshold)
+      ? Math.min(99, Math.max(10, Math.round(rawThreshold)))
+      : 85;
     const next: WebhookConfig = {
       enabled,
       url,
@@ -274,7 +267,8 @@ export function createSettingsRoutes(
     const allowedHeaders = Array.isArray(payload.allowedHeaders)
       ? payload.allowedHeaders.map((h) => h.trim()).filter(Boolean)
       : ["*"];
-    const maxAgeSeconds = Math.max(0, Number(payload.maxAgeSeconds ?? 3600));
+    const rawMaxAge = Number(payload.maxAgeSeconds);
+    const maxAgeSeconds = Number.isFinite(rawMaxAge) ? Math.max(0, Math.floor(rawMaxAge)) : 3600;
 
     if (allowedOrigins.length === 0) {
       set.status = 400;

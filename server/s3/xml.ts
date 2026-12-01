@@ -88,7 +88,8 @@ export function xmlInitiateMultipart(bucket: string, key: string, uploadId: stri
 
 export function xmlListMultipartUploads(
   bucket: string,
-  uploads: { objectKey: string; uploadId: string; createdAt: string }[]
+  uploads: { objectKey: string; uploadId: string; createdAt: string }[],
+  opts?: { maxUploads?: number; isTruncated?: boolean; nextKeyMarker?: string }
 ): string {
   const itemsXml = uploads
     .map(
@@ -101,11 +102,17 @@ export function xmlListMultipartUploads(
     )
     .join("\n");
 
+  const maxUploads = opts?.maxUploads ?? 1000;
+  const isTruncated = opts?.isTruncated ? "true" : "false";
+  const nextMarkerXml = opts?.nextKeyMarker
+    ? `\n  <NextKeyMarker>${escapeXml(opts.nextKeyMarker)}</NextKeyMarker>`
+    : "";
+
   return `<?xml version="1.0" encoding="UTF-8"?>
 <ListMultipartUploadsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
   <Bucket>${escapeXml(bucket)}</Bucket>
-  <MaxUploads>1000</MaxUploads>
-  <IsTruncated>false</IsTruncated>
+  <MaxUploads>${maxUploads}</MaxUploads>
+  <IsTruncated>${isTruncated}</IsTruncated>${nextMarkerXml}
 ${itemsXml}
 </ListMultipartUploadsResult>`;
 }
@@ -114,17 +121,25 @@ export function xmlListParts(
   bucket: string,
   key: string,
   uploadId: string,
-  parts: { partNumber: number; etag: string; size: number }[]
+  parts: { partNumber: number; etag: string; size: number; lastModified?: string }[],
+  opts?: { maxParts?: number; isTruncated?: boolean; nextPartNumberMarker?: number }
 ): string {
   const partsXml = parts
     .map(
       (p) => `  <Part>
-    <PartNumber>${p.partNumber}</PartNumber>
+    <PartNumber>${p.partNumber}</PartNumber>${p.lastModified ? `\n    <LastModified>${escapeXml(p.lastModified)}</LastModified>` : ""}
     <ETag>"${escapeXml(p.etag)}"</ETag>
     <Size>${p.size}</Size>
   </Part>`
     )
     .join("\n");
+
+  const maxParts = opts?.maxParts ?? 1000;
+  const isTruncated = opts?.isTruncated ? "true" : "false";
+  const nextMarkerXml =
+    opts?.nextPartNumberMarker !== undefined
+      ? `\n  <NextPartNumberMarker>${opts.nextPartNumberMarker}</NextPartNumberMarker>`
+      : "";
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <ListPartsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
@@ -132,10 +147,18 @@ export function xmlListParts(
   <Key>${escapeXml(key)}</Key>
   <UploadId>${escapeXml(uploadId)}</UploadId>
   <StorageClass>STANDARD</StorageClass>
-  <MaxParts>1000</MaxParts>
-  <IsTruncated>false</IsTruncated>
+  <MaxParts>${maxParts}</MaxParts>
+  <IsTruncated>${isTruncated}</IsTruncated>${nextMarkerXml}
 ${partsXml}
 </ListPartsResult>`;
+}
+
+export function xmlCopyObjectResult(etag: string, lastModified: string): string {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <LastModified>${escapeXml(lastModified)}</LastModified>
+  <ETag>"${escapeXml(etag)}"</ETag>
+</CopyObjectResult>`;
 }
 
 export function xmlCompleteMultipart(bucket: string, key: string, etag: string): string {
@@ -150,11 +173,14 @@ export function xmlCompleteMultipart(bucket: string, key: string, etag: string):
 
 export function xmlDeleteResult(
   deleted: string[],
-  errors: { key: string; code: string; message: string }[] = []
+  errors: { key: string; code: string; message: string }[] = [],
+  quiet: boolean = false
 ): string {
-  const deletedXml = deleted
-    .map((k) => `  <Deleted>\n    <Key>${escapeXml(k)}</Key>\n  </Deleted>`)
-    .join("\n");
+  const deletedXml = quiet
+    ? ""
+    : deleted
+        .map((k) => `  <Deleted>\n    <Key>${escapeXml(k)}</Key>\n  </Deleted>`)
+        .join("\n");
   const errorsXml = errors
     .map(
       (e) => `  <Error>\n    <Key>${escapeXml(e.key)}</Key>\n    <Code>${escapeXml(e.code)}</Code>\n    <Message>${escapeXml(e.message)}</Message>\n  </Error>`

@@ -76,6 +76,7 @@
 import { ref, onMounted } from "vue";
 import AppIcon from "./AppIcon.vue";
 import { useToast } from "../composables/useToast";
+import { copyToClipboard } from "../lib/clipboard";
 
 const props = defineProps<{
   objectKey: string;
@@ -121,10 +122,14 @@ async function generateLink(seconds: number) {
   }
 }
 
-function copyUrl() {
+async function copyUrl() {
   if (!generatedUrl.value) return;
-  navigator.clipboard.writeText(generatedUrl.value);
-  toast.success("Tautan Presigned disalin ke clipboard!");
+  const ok = await copyToClipboard(generatedUrl.value);
+  if (ok) {
+    toast.success("Tautan Presigned disalin ke clipboard!");
+  } else {
+    toast.error("Gagal menyalin ke clipboard");
+  }
 }
 
 onMounted(() => {
