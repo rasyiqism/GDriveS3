@@ -33,6 +33,12 @@
 ### S3 Access Keys
 ![S3 Access Keys](docs/public/screenshots/access-keys.png)
 
+### Live Activity Logs
+![Live Activity Logs](docs/public/screenshots/activity-logs.png)
+
+### Settings (Webhook, CORS, Audit & Backup)
+![Settings](docs/public/screenshots/settings.jpg)
+
 ---
 
 ## Directory Structure
@@ -40,21 +46,27 @@
 ```text
 .
 ├── server/                 # Backend (Bun + Elysia + Drizzle ORM)
-│   ├── api/                # Panel REST API (auth, accounts, buckets, keys, settings, logs)
-│   ├── core/               # Config, AES-256-GCM cipher, CORS, webhook & terminal logger
+│   ├── api/                # Panel REST API (auth, accounts, layer2, buckets, keys, settings, logs)
+│   ├── core/               # Config, AES-256-GCM cipher, CORS, Layer 2 config, webhook & logger
 │   ├── db/                 # SQLite schema & bun:sqlite connection
 │   ├── drive/              # Google Drive OAuth2, Resumable Client, & Balancer
-│   ├── s3/                 # SigV4 auth, XML serializer, Multipart, & S3 Engine
+│   ├── s3/                 # SigV4 auth, XML serializer, Multipart, External S3 Client, & Engine
 │   └── index.ts            # Main entrypoint dual listener (:9000 & :8787)
 ├── panel/                  # Frontend Admin Panel (Vue 3 + Vite + Tailwind v4)
 │   └── src/
 │       ├── components/     # AppLayout, AppIcon, BottomSheet, Modals, Snippets
 │       ├── composables/    # useTheme & useToast
-│       ├── lib/            # Formatters & client-side image optimizer
-│       └── views/          # Dashboard, Buckets, FileManager, Accounts, Keys, Logs, Settings, Login
+│       ├── lib/            # Formatters, clipboard helper & client-side image optimizer
+│       └── views/          # Dashboard, Buckets, FileManager, Accounts, Layer2, Keys, Logs, Settings, Login
 ├── docs/                   # Documentation & VitePress Live Docs
 │   ├── .vitepress/         # VitePress configuration
-│   ├── USER_GUIDE.md       # User guide & Google OAuth setup
+│   ├── guide/              # Introduction, Quick Start, Google OAuth setup
+│   ├── features/           # Drive Pool, Layer 2 S3 Pool, File Manager, Access Keys
+│   ├── clients/            # AWS CLI, rclone, Node.js, Python integration guides
+│   ├── reference/          # S3 API compatibility & Panel REST API reference
+│   ├── deployment/         # Environment variables, Docker, Dokploy & HTTPS
+│   ├── operations/         # Security model, backups, audit & troubleshooting
+│   ├── USER_GUIDE.md       # Consolidated user guide
 │   └── ARCHITECTURE.md     # Architecture & cryptography reference
 ├── tests/                  # Unit & integration tests (bun test)
 ├── package.json            # Root dependencies & scripts
@@ -124,7 +136,7 @@ aws s3 ls s3://my-bucket/ --endpoint-url http://localhost:9000
 GDriveS3 is built for **personal/team backups, media archives, and homelab storage** over Google Drive. Keep these architectural boundaries in mind before deploying:
 
 - **Google Drive API Limits & Double-Hop Proxy**: All object transfers stream through the GDriveS3 server and are subject to Google Drive's API rate limits and 750 GB/day per-account upload cap. Built-in exponential backoff retries `429`/`5xx` responses, and Drive telemetry is exposed on the Dashboard.
-- **External S3 Layer 2 Pool (Zero Local Storage)**: When Google Drive uploads fail (quota exceeded, rate limit, revoked token, or empty pool), GDriveS3 can automatically failover to a prioritized pool of free/external S3-compatible providers (Cloudflare R2, Backblaze B2, Storj, Supabase S3, MinIO) with zero local VPS disk storage and migrate them back to Google Drive automatically or on demand from the Settings panel.
+- **External S3 Layer 2 Pool (Zero Local Storage)**: When Google Drive uploads fail (quota exceeded, rate limit, revoked token, or empty pool), GDriveS3 can automatically failover to a prioritized pool of free/external S3-compatible providers (Cloudflare R2, Backblaze B2, Storj, Neon Object Storage, Supabase S3, MinIO) with zero local VPS disk storage and migrate them back to Google Drive automatically or on demand from the **Layer 2 S3 Pool** menu.
 - **Single-Node SQLite State**: Bucket/object metadata and multipart manifests live in local SQLite (`gdrives3.db`). Always back up both `gdrives3.db` (via the 1-click Snapshot button in Settings) and `GDRIVES3_ENCRYPTION_KEY` / `.enckey`.
 - **Google OAuth Testing Mode Expiry**: Unverified Google Cloud OAuth apps in *Testing* mode expire refresh tokens every 7 days. Switch your consent screen to *In Production* (or *Internal* for Workspace) for long-running pools.
 - **S3 Subset**: Uses **Path-Style** addressing (`forcePathStyle: true`) and supports scoped per-bucket/read-only Access Keys, but does not implement virtual-hosted-style buckets, object versioning, ACLs, or Presigned POST.

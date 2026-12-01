@@ -89,6 +89,16 @@ On the **Dashboard**, choose how new S3 uploads are distributed across linked ac
 
 ![Layer 2 S3 Pool](/screenshots/layer2-pool.png)
 
+### F. Monitoring Live Activity Logs
+Open **Log Aktivitas** to view real-time HTTP telemetry across both the S3 Endpoint (`:9000`) and Panel API (`:8787`), with quick filters for **S3 API**, **Panel API**, and **Error / 4xx-5xx**, plus path search and live auto-refresh.
+
+![Live Activity Logs](/screenshots/activity-logs.png)
+
+### G. Settings (Webhook, S3 CORS, Audit & Backup)
+Open **Pengaturan** to configure Discord/Slack/HTTP quota & OAuth alerts, update dynamic S3 CORS rules (`:9000`), run a **Drive ↔ SQLite Audit**, inspect pending Drive deletes, and download a 1-click hot SQLite `.db` snapshot.
+
+![Settings — Webhook, S3 CORS, Audit & Snapshot Backup](/screenshots/settings.jpg)
+
 ---
 
 ## 4. Connecting S3 Clients
