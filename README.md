@@ -1,8 +1,27 @@
-# GDriveS3
+<div align="center">
+  <img src="docs/public/logo.svg" alt="GDriveS3 Logo" width="84" height="84" />
+  <h1>GDriveS3</h1>
+  <p>
+    <strong>Open-Source S3-Compatible Object Storage Gateway over Google Drive.</strong><br />
+    Multi-account Drive pooling, zero local object storage, Layer 2 external S3 failover, AES-256-GCM encryption at rest, and a modern Vue 3 Admin Panel — powered by Bun + ElysiaJS + SQLite.
+  </p>
 
-> **S3-Compatible Object Storage over Google Drive.**  
-> Built with **Bun + ElysiaJS + Drizzle ORM (`bun:sqlite`)**, and a **Vue 3 + Vite + Tailwind CSS v4** Admin Panel.  
-> Documentation: **[https://gdrives3.crediblemark.com/](https://gdrives3.crediblemark.com/)**
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
+    <a href="https://github.com/crediblemark-official/GDriveS3/actions/workflows/ci.yml"><img src="https://github.com/crediblemark-official/GDriveS3/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/crediblemark-official/GDriveS3/actions/workflows/docker.yml"><img src="https://github.com/crediblemark-official/GDriveS3/actions/workflows/docker.yml/badge.svg" alt="Docker" /></a>
+    <a href="https://gdrives3.crediblemark.com/"><img src="https://img.shields.io/badge/docs-gdrives3.crediblemark.com-10b981" alt="Documentation" /></a>
+    <img src="https://img.shields.io/badge/built%20with-Bun%20%2B%20TypeScript-18181b" alt="Built with Bun + TypeScript" />
+  </p>
+
+  <p>
+    <a href="https://gdrives3.crediblemark.com/">Documentation</a> &bull;
+    <a href="#quick-start">Quick Start</a> &bull;
+    <a href="#screenshots">Screenshots</a> &bull;
+    <a href="https://gdrives3.crediblemark.com/ARCHITECTURE">Architecture</a> &bull;
+    <a href="https://github.com/crediblemark-official/GDriveS3/issues">Report Issue</a>
+  </p>
+</div>
 
 ---
 
@@ -10,9 +29,10 @@
 
 - **S3-Compatible API (`:9000`)**: Supports AWS Signature V4 (`Authorization` header & Presigned URLs), `ListBuckets`, `CreateBucket`, `DeleteBucket`, `HeadBucket`, `PutObject`, `GetObject` (byte-range streaming), `HeadObject`, `CopyObject`, `DeleteObject`, `Multi-Object Delete`, and **S3 Multipart Upload**.
 - **Google Drive Storage Pool**: Combine multiple Google Drive accounts into a single storage pool with load-balancing strategies (*Round Robin*, *Least Used*, *Fill First*, *Hash Key*) and clean folder mapping under `GDriveS3/<bucket>/`.
-- **Zero Local Object Storage**: Files are streamed directly to Google Drive API v3 via resumable uploads; only metadata is stored in local SQLite (`gdrives3-data/gdrives3.db`).
-- **Encrypted at Rest**: OAuth refresh tokens and S3 Secret Access Keys are encrypted in SQLite using **AES-256-GCM**.
-- **Admin Web Panel (`:8787`)**: File Manager with virtual folder navigation, file previews, *sliced multipart upload* (>10 MB), optional client-side image optimization, 1-click Presigned URL generator, webhook alerts, dynamic S3 CORS settings, Layer 2 External S3 Pool management, and account quota monitoring.
+- **Layer 2 External S3 Pool (Zero Local Storage)**: Automatically fails over when Google Drive hits quotas or rate limits across a prioritized pool of external S3 providers (**Cloudflare R2**, **Backblaze B2**, **Storj**, **Neon Object Storage**, **Supabase S3**, **MinIO**) without touching local VPS disk, with hourly or manual migration back to Google Drive.
+- **Zero Local Object Storage**: Files stream directly to Google Drive API v3 (or Layer 2 S3) via resumable/streaming uploads; only metadata lives in local SQLite (`gdrives3-data/gdrives3.db`).
+- **Encrypted at Rest**: Google OAuth refresh tokens, S3 Secret Access Keys, and Layer 2 credentials are encrypted in SQLite using **AES-256-GCM**.
+- **Admin Web Panel (`:8787`)**: File Manager with virtual folder navigation, file previews, *sliced multipart upload* (>10 MB), optional client-side image optimization, 1-click Presigned URL generator, webhook alerts, dynamic S3 CORS settings, Drive ↔ SQLite audit/reconcile, 1-click `.db` snapshot backup, and real-time HTTP **Activity Logs**.
 
 ---
 
@@ -100,7 +120,10 @@ bun run build
 ```
 The compiled static panel from `panel/dist` is automatically served by Elysia on port `8787` (`http://localhost:8787`).
 
-### 4. Live Documentation (VitePress)
+### 4. Docker / Dokploy Deployment
+Prebuilt container images and deployment templates are documented in the [Docker & Dokploy Guide](https://gdrives3.crediblemark.com/deployment/docker-dokploy).
+
+### 5. Live Documentation (VitePress)
 ```bash
 # Preview documentation locally
 bun run docs:dev
@@ -143,6 +166,20 @@ GDriveS3 is built for **personal/team backups, media archives, and homelab stora
 
 ---
 
+## Contributing
+
+Contributions, bug reports, and feature ideas are welcome!
+
+1. Fork this repository and create a feature branch (`git checkout -b feat/my-feature`).
+2. Make your changes and run type checks and tests before opening a pull request:
+   ```bash
+   bun run typecheck
+   bun test
+   ```
+3. Open a [Pull Request](https://github.com/crediblemark-official/GDriveS3/pulls) or report issues via [GitHub Issues](https://github.com/crediblemark-official/GDriveS3/issues).
+
+---
+
 ## License
 
-Released under the [MIT](LICENSE) license.
+Open-source software released under the [MIT License](LICENSE).
