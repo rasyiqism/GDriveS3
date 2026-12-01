@@ -19,6 +19,36 @@ describe("Terminal Logger Telemetry", () => {
     }).not.toThrow();
   });
 
+  it("should display custom domains cleanly in startup banner without border overflow", () => {
+    const lines: string[] = [];
+    const originalLog = console.log;
+    console.log = (...args: any[]) => {
+      lines.push(args.join(" ").replace(/\x1b\[[0-9;]*m/g, ""));
+    };
+
+    try {
+      logger.printBanner({
+        version: "v1.0.0",
+        s3Port: 9000,
+        panelPort: 8787,
+        host: "0.0.0.0",
+        dataDir: "/var/lib/gdrives3-data",
+        oauthConfigured: true,
+        s3PublicUrl: "https://s3.very-long-custom-domain.example.com",
+        panelPublicUrl: "https://drive.very-long-custom-domain.example.com",
+      });
+    } finally {
+      console.log = originalLog;
+    }
+
+    const output = lines.join("\n");
+    expect(output).toContain("https://s3.very-long-custom-domain.example.com (:9000)");
+    expect(output).toContain("https://drive.very-long-custom-domain.example.com (:8787)");
+    const boxLines = lines.filter((l) => l.includes("│"));
+    const lengths = new Set(boxLines.map((l) => l.length));
+    expect(lengths.size).toBe(1);
+  });
+
   it("should log request telemetry cleanly through Elysia middleware", async () => {
     let logged = false;
     const originalLog = console.log;

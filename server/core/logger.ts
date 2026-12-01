@@ -38,6 +38,8 @@ export interface BannerInfo {
   accountsCount?: number;
   primaryEmail?: string;
   balancingStrategy?: string;
+  s3PublicUrl?: string;
+  panelPublicUrl?: string;
 }
 
 export interface LogEntry {
@@ -168,8 +170,14 @@ export const logger = {
   },
 
   printBanner(info: BannerInfo) {
-    const s3Url = `http://${info.host === "0.0.0.0" ? "localhost" : info.host}:${info.s3Port}`;
-    const panelUrl = `http://${info.host === "0.0.0.0" ? "localhost" : info.host}:${info.panelPort}`;
+    const localS3Url = `http://${info.host === "0.0.0.0" ? "localhost" : info.host}:${info.s3Port}`;
+    const localPanelUrl = `http://${info.host === "0.0.0.0" ? "localhost" : info.host}:${info.panelPort}`;
+    const s3Display = info.s3PublicUrl
+      ? `${info.s3PublicUrl} ${ansi.dim}(:${info.s3Port})${ansi.reset}`
+      : localS3Url;
+    const panelDisplay = info.panelPublicUrl
+      ? `${info.panelPublicUrl} ${ansi.dim}(:${info.panelPort})${ansi.reset}`
+      : localPanelUrl;
     const bunVer = `Bun ${Bun.version} (Linux)`;
     const appVer = info.version || "v1.0.0";
 
@@ -181,26 +189,38 @@ export const logger = {
       ? `${ansi.brightGreen}${info.accountsCount} Akun Google${ansi.reset} ${ansi.dim}(${info.balancingStrategy || "Round Robin"})${ansi.reset}`
       : `${ansi.gray}0 Akun (Tautkan di Panel)${ansi.reset}`;
 
-    const WIDTH = 52;
-    const boxRow = (content: string) => `  ${ansi.gray}│${ansi.reset}  ${padEndVisible(content, WIDTH)}  ${ansi.gray}│${ansi.reset}`;
-
     const titleLeft = `${ansi.bold}${ansi.brightCyan}GDriveS3${ansi.reset} ${ansi.dim}${appVer}${ansi.reset}`;
     const titleRight = `${ansi.dim}${bunVer}${ansi.reset}`;
+    const subtitle = `${ansi.dim}S3-Compatible Object Storage over Google Drive${ansi.reset}`;
+    const s3Row = `${ansi.cyan}➜${ansi.reset}  ${ansi.bold}S3 Gateway:${ansi.reset}   ${ansi.brightGreen}${s3Display}${ansi.reset}`;
+    const panelRow = `${ansi.cyan}➜${ansi.reset}  ${ansi.bold}Web Panel:${ansi.reset}    ${ansi.brightCyan}${panelDisplay}${ansi.reset}`;
+    const oauthRow = `${ansi.dim}•  OAuth:${ansi.reset}        ${oauthStatus}`;
+    const poolRow = `${ansi.dim}•  Storage Pool:${ansi.reset} ${poolStatus}`;
+    const dbRow = `${ansi.dim}•  Database:${ansi.reset}     ${ansi.dim}SQLite (${info.dataDir}/gdrives3.db)${ansi.reset}`;
+    const sweeperRow = `${ansi.dim}•  Sweeper:${ansi.reset}      ${ansi.dim}Multipart cleanup aktif (tiap 1 jam)${ansi.reset}`;
+
+    const minTitleWidth = stripAnsi(titleLeft).length + 2 + stripAnsi(titleRight).length;
+    const WIDTH = Math.max(
+      52,
+      minTitleWidth,
+      ...[subtitle, s3Row, panelRow, oauthRow, poolRow, dbRow, sweeperRow].map((r) => stripAnsi(r).length)
+    );
+    const boxRow = (content: string) => `  ${ansi.gray}│${ansi.reset}  ${padEndVisible(content, WIDTH)}  ${ansi.gray}│${ansi.reset}`;
     const gap = Math.max(1, WIDTH - stripAnsi(titleLeft).length - stripAnsi(titleRight).length);
 
     console.log("");
     console.log(`  ${ansi.gray}┌${"─".repeat(WIDTH + 4)}┐${ansi.reset}`);
     console.log(boxRow(`${titleLeft}${" ".repeat(gap)}${titleRight}`));
-    console.log(boxRow(`${ansi.dim}S3-Compatible Object Storage over Google Drive${ansi.reset}`));
+    console.log(boxRow(subtitle));
     console.log(`  ${ansi.gray}├${"─".repeat(WIDTH + 4)}┤${ansi.reset}`);
     console.log(boxRow(""));
-    console.log(boxRow(`${ansi.cyan}➜${ansi.reset}  ${ansi.bold}S3 Gateway:${ansi.reset}   ${ansi.brightGreen}${s3Url}${ansi.reset}`));
-    console.log(boxRow(`${ansi.cyan}➜${ansi.reset}  ${ansi.bold}Web Panel:${ansi.reset}    ${ansi.brightCyan}${panelUrl}${ansi.reset}`));
+    console.log(boxRow(s3Row));
+    console.log(boxRow(panelRow));
     console.log(boxRow(""));
-    console.log(boxRow(`${ansi.dim}•  OAuth:${ansi.reset}        ${oauthStatus}`));
-    console.log(boxRow(`${ansi.dim}•  Storage Pool:${ansi.reset} ${poolStatus}`));
-    console.log(boxRow(`${ansi.dim}•  Database:${ansi.reset}     ${ansi.dim}SQLite (${info.dataDir}/gdrives3.db)${ansi.reset}`));
-    console.log(boxRow(`${ansi.dim}•  Sweeper:${ansi.reset}      ${ansi.dim}Multipart cleanup aktif (tiap 1 jam)${ansi.reset}`));
+    console.log(boxRow(oauthRow));
+    console.log(boxRow(poolRow));
+    console.log(boxRow(dbRow));
+    console.log(boxRow(sweeperRow));
     console.log(boxRow(""));
     console.log(`  ${ansi.gray}└${"─".repeat(WIDTH + 4)}┘${ansi.reset}`);
     console.log("");

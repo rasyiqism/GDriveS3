@@ -73,10 +73,25 @@
         <div>
           <div class="flex items-center justify-between text-secondary mb-2">
             <span class="text-[11px] font-mono font-bold uppercase tracking-wider text-muted">Endpoint AWS S3</span>
-            <AppIcon name="server" class="w-4 h-4 text-muted" />
+            <button
+              type="button"
+              @click="copyEndpoint"
+              class="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-subtle bg-canvas hover:bg-surface-raised text-[11px] font-mono text-secondary hover:text-primary transition-colors"
+              title="Salin endpoint S3"
+            >
+              <AppIcon name="copy" class="w-3 h-3" />
+              <span>Salin</span>
+            </button>
           </div>
           <div class="p-2.5 bg-canvas border border-subtle rounded-lg font-mono text-xs text-primary break-all select-all">
             {{ stats.s3Endpoint }}
+          </div>
+          <div
+            v-if="showEndpointWarning"
+            class="mt-2 p-2 rounded-lg border border-warning-border bg-warning-bg text-[11px] text-warning leading-snug"
+          >
+            Terdeteksi reverse proxy HTTPS. Jika memakai subdomain S3 terpisah (mis. <code>https://s3.domain.com</code>), atur di
+            <RouterLink to="/settings" class="font-semibold underline hover:opacity-80">Pengaturan &rarr;</RouterLink>.
           </div>
         </div>
 
@@ -266,6 +281,7 @@ import { ref, computed, onMounted } from "vue";
 import AppIcon from "../components/AppIcon.vue";
 import CodeSnippetsCard from "../components/CodeSnippetsCard.vue";
 import { useToast } from "../composables/useToast";
+import { copyToClipboard } from "../lib/clipboard";
 import { formatBytes } from "../lib/format";
 
 const toast = useToast();
@@ -289,6 +305,7 @@ const stats = ref({
     failedRequests: 0,
   },
   s3Endpoint: "http://localhost:9000",
+  s3EndpointConfigured: true,
   accounts: [] as any[],
 });
 
@@ -306,6 +323,22 @@ const usagePercent = computed(() => {
   if (stats.value.totalStorageLimit === 0) return 0;
   return Math.min(100, Math.round((stats.value.totalStorageUsage / stats.value.totalStorageLimit) * 100));
 });
+
+const showEndpointWarning = computed(() => {
+  if (stats.value.s3EndpointConfigured) return false;
+  if (typeof window === "undefined") return false;
+  const host = window.location.hostname;
+  return window.location.protocol === "https:" && host !== "localhost" && host !== "127.0.0.1";
+});
+
+async function copyEndpoint() {
+  const ok = await copyToClipboard(stats.value.s3Endpoint);
+  if (ok) {
+    toast.success("Endpoint S3 disalin");
+  } else {
+    toast.error("Gagal menyalin endpoint");
+  }
+}
 
 async function fetchStats() {
   try {

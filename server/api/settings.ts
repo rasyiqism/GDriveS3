@@ -21,7 +21,7 @@ import {
   type S3CorsConfig,
 } from "../core/corsConfig";
 import { getLayer2Config } from "../core/layer2Config";
-import { resolveS3Endpoint } from "../core/config";
+import { getEffectiveS3PublicUrl, normalizeS3PublicUrl, resolveS3Endpoint } from "../core/config";
 
 export function createSettingsRoutes(
   db: AppDatabase,
@@ -50,6 +50,7 @@ export function createSettingsRoutes(
     const totalStorageUsage = accounts.reduce((acc, a) => acc + (a.storageUsage || 0), 0);
     const layer2Stats = engine.getLayer2Stats();
     const layer2Config = getLayer2Config(db);
+    const effectiveEndpoint = getEffectiveS3PublicUrl(db, opts?.s3PublicUrl);
 
     return {
       accountsCount: accounts.length,
@@ -65,7 +66,9 @@ export function createSettingsRoutes(
       layer2ProvidersCount: layer2Stats.activeProvidersCount,
       driveTelemetry: DriveClient.getTelemetry(),
       s3Port: opts?.s3Port || Number(process.env.GDRIVES3_S3_PORT || 9000),
-      s3Endpoint: resolveS3Endpoint(request, opts?.s3PublicUrl, opts?.s3Port),
+      s3Endpoint: resolveS3Endpoint(request, effectiveEndpoint.url, opts?.s3Port),
+      s3EndpointConfigured: effectiveEndpoint.source !== "auto",
+      s3EndpointSource: effectiveEndpoint.source,
       accounts: accounts.map((a) => ({
         id: a.id,
         email: a.email,
@@ -284,6 +287,50 @@ export function createSettingsRoutes(
 
     saveS3CorsConfig(db, next);
     return { success: true, config: next };
+  });
+
+  // Get Public S3 Endpoint Config
+  router.get("/settings/endpoint", async ({ request }) => {
+    const s3Port = opts?.s3Port || Number(process.env.GDRIVES3_S3_PORT || 9000);
+    const effective = getEffectiveS3PublicUrl(db, opts?.s3PublicUrl);
+    return {
+      s3PublicUrl: effective.dbValue,
+      effectiveEndpoint: resolveS3Endpoint(request, effective.url, s3Port),
+      source: effective.source,
+      envDefault: effective.envValue,
+      s3Port,
+    };
+  });
+
+  // Update Public S3 Endpoint Config
+  router.put("/settings/endpoint", async ({ request, body, set }) => {
+    const payload = (body as { s3PublicUrl?: string }) || {};
+    let normalized = "";
+    try {
+      normalized = normalizeS3PublicUrl(payload.s3PublicUrl || "");
+    } catch (err: any) {
+      set.status = 400;
+      return { error: err?.message || "Format Public S3 URL tidak valid" };
+    }
+
+    if (normalized) {
+      db.insert(systemSettings)
+        .values({ key: "s3_public_url", value: normalized })
+        .onConflictDoUpdate({ target: systemSettings.key, set: { value: normalized } })
+        .run();
+    } else {
+      db.delete(systemSettings).where(eq(systemSettings.key, "s3_public_url")).run();
+    }
+
+    const s3Port = opts?.s3Port || Number(process.env.GDRIVES3_S3_PORT || 9000);
+    const effective = getEffectiveS3PublicUrl(db, opts?.s3PublicUrl);
+    return {
+      success: true,
+      s3PublicUrl: effective.dbValue,
+      effectiveEndpoint: resolveS3Endpoint(request, effective.url, s3Port),
+      source: effective.source,
+      envDefault: effective.envValue,
+    };
   });
 
   return router;

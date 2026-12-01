@@ -83,14 +83,33 @@
         </div>
       </div>
 
-      <!-- Section 2: S3 CORS Policy -->
+      <!-- Section 2: Public S3 Endpoint & CORS Policy -->
       <div class="p-5 sm:p-6 space-y-5">
         <div class="border-b border-subtle pb-3">
-          <h2 class="font-bold text-sm text-primary">Kebijakan CORS S3 (:{{ s3Port }})</h2>
-          <p class="text-xs text-muted mt-0.5">Atur origin browser yang diizinkan mengakses endpoint S3 secara langsung.</p>
+          <h2 class="font-bold text-sm text-primary">Endpoint Publik &amp; CORS S3 (:{{ s3Port }})</h2>
+          <p class="text-xs text-muted mt-0.5">Atur domain publik S3 (reverse proxy) serta origin browser yang diizinkan mengakses endpoint S3.</p>
         </div>
 
         <div class="space-y-4">
+          <div class="p-3.5 rounded-lg bg-canvas border border-subtle space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <label class="text-xs font-semibold text-secondary">Public S3 Endpoint URL</label>
+              <span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-surface border border-subtle text-muted">
+                Sumber: {{ endpointSourceLabel }}
+              </span>
+            </div>
+            <input
+              v-model="endpointForm.s3PublicUrl"
+              type="url"
+              placeholder="https://s3.domainkamu.com"
+              class="w-full px-3.5 py-2 text-xs bg-surface border border-subtle rounded-lg font-mono text-primary focus:outline-none focus:border-border-strong focus:ring-2 focus:ring-indigo-500/15 transition-all"
+            />
+            <p class="text-[11px] text-muted leading-relaxed">
+              Untuk deploy di Dokploy, Coolify, Caddy, atau Nginx, isi subdomain S3 tanpa port <code>:9000</code>. Kosongkan untuk memakai env <code>GDRIVES3_S3_PUBLIC_URL</code> atau auto-detect.
+              <span class="block font-mono text-secondary mt-1">Aktif: {{ endpointForm.effectiveEndpoint }}</span>
+            </p>
+          </div>
+
           <div class="space-y-1.5">
             <label class="text-xs font-semibold text-secondary">Allowed Origins (satu per baris atau <code>*</code>)</label>
             <textarea
@@ -297,7 +316,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from "vue";
+import { ref, computed, onMounted } from "vue";
 import AppIcon from "../components/AppIcon.vue";
 import { useToast } from "../composables/useToast";
 import { formatBytes } from "../lib/format";
@@ -332,13 +351,28 @@ const cors = ref({
 const originsText = ref("*");
 const headersText = ref("*");
 
+const endpointForm = ref({
+  s3PublicUrl: "",
+  effectiveEndpoint: "http://localhost:9000",
+  source: "auto" as "db" | "env" | "observed" | "auto",
+  envDefault: "",
+});
+
+const endpointSourceLabel = computed(() => {
+  if (endpointForm.value.source === "db") return "Panel UI";
+  if (endpointForm.value.source === "env") return "Env";
+  if (endpointForm.value.source === "observed") return "Auto (S3 Domain)";
+  return "Auto-detect";
+});
+
 async function loadSettings() {
   try {
-    const [wRes, cRes, pRes, sRes] = await Promise.all([
+    const [wRes, cRes, pRes, sRes, eRes] = await Promise.all([
       fetch("/api/settings/webhook"),
       fetch("/api/settings/cors"),
       fetch("/api/storage/pending-deletes"),
       fetch("/api/stats"),
+      fetch("/api/settings/endpoint"),
     ]);
 
     if (wRes.ok) {
@@ -356,6 +390,15 @@ async function loadSettings() {
     if (sRes.ok) {
       const stats = await sRes.json();
       if (stats?.s3Port) s3Port.value = Number(stats.s3Port);
+    }
+    if (eRes.ok) {
+      const eData = await eRes.json();
+      endpointForm.value = {
+        s3PublicUrl: eData.s3PublicUrl || "",
+        effectiveEndpoint: eData.effectiveEndpoint || "http://localhost:9000",
+        source: eData.source || "auto",
+        envDefault: eData.envDefault || "",
+      };
     }
   } catch {
     toast.error("Gagal memuat pengaturan sistem");
@@ -491,7 +534,25 @@ async function saveAll() {
       return;
     }
 
-    toast.success("Pengaturan Webhook & CORS disimpan");
+    const eRes = await fetch("/api/settings/endpoint", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ s3PublicUrl: endpointForm.value.s3PublicUrl }),
+    });
+    if (!eRes.ok) {
+      const err = await eRes.json().catch(() => ({}));
+      toast.error(err.error || "Gagal menyimpan Public S3 Endpoint");
+      return;
+    }
+    const eData = await eRes.json();
+    endpointForm.value = {
+      s3PublicUrl: eData.s3PublicUrl || "",
+      effectiveEndpoint: eData.effectiveEndpoint || "http://localhost:9000",
+      source: eData.source || "auto",
+      envDefault: eData.envDefault || "",
+    };
+
+    toast.success("Pengaturan Webhook, Endpoint S3 & CORS disimpan");
   } catch {
     toast.error("Kesalahan jaringan saat menyimpan pengaturan");
   } finally {

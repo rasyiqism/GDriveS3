@@ -4,6 +4,7 @@ import type { AppDatabase } from "../db/client";
 import { buckets, objects, s3AccessKeys } from "../db/schema";
 import type { S3Engine } from "./engine";
 import type { TokenCipher } from "../core/crypto";
+import { recordObservedS3Origin } from "../core/config";
 import { parseSigV4, verifySigV4 } from "./sigv4";
 import {
   xmlListBuckets,
@@ -227,6 +228,9 @@ export function createS3Router(
       set.headers["Content-Type"] = "application/xml";
       return xmlError("SignatureDoesNotMatch", "Signature tidak cocok", request.url);
     }
+
+    // Catat custom domain S3 yang terverifikasi SigV4 agar presigned URL / Dashboard otomatis mengikuti domain
+    recordObservedS3Origin(request, false);
 
     // 4. Terapkan Policy Access Key (read_only & allowedBuckets)
     const policy = parseKeyPolicy(keyRow);

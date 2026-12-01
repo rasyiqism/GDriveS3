@@ -10,7 +10,8 @@ GDriveS3 reads configuration from environment variables and `.env` in the projec
 |---|---|---|
 | `GDRIVES3_PORT` | `8787` | Web Panel & REST API listening port (`PORT` also accepted as fallback) |
 | `GDRIVES3_S3_PORT` | `9000` | AWS S3 API gateway listening port |
-| `GDRIVES3_S3_PUBLIC_URL` | *(empty)* | Public S3 URL (e.g. `https://s3.yourdomain.com`) used for presigned URLs & snippets |
+| `GDRIVES3_S3_PUBLIC_URL` | *(empty)* | Public S3 URL (e.g. `https://s3.yourdomain.com`) used for startup banner, presigned URLs & snippets (can also be set in **Pengaturan** UI or auto-detected from S3 traffic) |
+| `GDRIVES3_PANEL_PUBLIC_URL` | *(auto from OAuth URI)* | Optional public Admin Panel URL for the startup banner (auto-derived from `GDRIVES3_GOOGLE_REDIRECT_URI` when non-localhost) |
 | `GDRIVES3_HOST` | `0.0.0.0` | Network interface bind address |
 | `GDRIVES3_DATA_DIR` | `./gdrives3-data` | Persistent directory for `gdrives3.db` and `.enckey` |
 | `GDRIVES3_ADMIN_EMAIL` | `admin@gdrives3.local` | Initial/synced admin login email |

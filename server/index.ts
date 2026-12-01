@@ -1,6 +1,11 @@
 import { Elysia } from "elysia";
 import { cors } from "@elysiajs/cors";
-import { loadConfig } from "./core/config";
+import {
+  loadConfig,
+  getEffectiveS3PublicUrl,
+  resolvePanelPublicUrl,
+  recordObservedS3Origin,
+} from "./core/config";
 import { TokenCipher } from "./core/crypto";
 import { logger, createHttpLogger } from "./core/logger";
 import { getS3CorsConfig } from "./core/corsConfig";
@@ -63,6 +68,11 @@ async function main() {
   const s3App = new Elysia()
     .use(createHttpLogger("s3"))
     .onBeforeHandle(({ request, set }) => {
+      const detected = recordObservedS3Origin(request, true);
+      if (detected) {
+        logger.info("s3", `Terdeteksi custom domain S3 Gateway: ${detected}`);
+      }
+
       const origin = request.headers.get("origin");
       const corsCfg = getS3CorsConfig(db);
       const allowAll = corsCfg.allowedOrigins.includes("*");
@@ -129,6 +139,8 @@ async function main() {
   panelApp.listen({ port: config.port, hostname: config.host });
 
   // Cetak banner terminal modern & rapi
+  const effectiveS3 = getEffectiveS3PublicUrl(db, config.s3PublicUrl);
+  const panelPublicUrl = resolvePanelPublicUrl(config.panelPublicUrl, config.googleRedirectUri);
   logger.printBanner({
     s3Port: config.s3Port,
     panelPort: config.port,
@@ -138,6 +150,8 @@ async function main() {
     accountsCount,
     primaryEmail,
     balancingStrategy,
+    s3PublicUrl: effectiveS3.url || undefined,
+    panelPublicUrl: panelPublicUrl || undefined,
   });
 
   // 6. Background Sweeper (membersihkan multipart upload terbengkalai & antrean hapus Drive)

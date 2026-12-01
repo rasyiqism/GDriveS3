@@ -53,7 +53,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: "Environment Variables", link: "/deployment/environment" },
-          { text: "Docker, Dokploy & HTTPS", link: "/deployment/docker-dokploy" },
+          { text: "Self-Hosted Deployment", link: "/deployment/docker-dokploy" },
           { text: "Security Model", link: "/operations/security" },
           { text: "Maintenance & Backups", link: "/operations/maintenance" },
         ],

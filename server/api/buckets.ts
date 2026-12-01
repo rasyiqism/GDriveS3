@@ -4,7 +4,7 @@ import type { AppDatabase } from "../db/client";
 import { buckets, multipartUploads, objects, s3AccessKeys } from "../db/schema";
 import type { S3Engine } from "../s3/engine";
 import type { TokenCipher } from "../core/crypto";
-import { resolveS3Endpoint } from "../core/config";
+import { getEffectiveS3PublicUrl, resolveS3Endpoint } from "../core/config";
 import { generatePresignedUrl } from "../s3/sigv4";
 
 function sanitizeFilename(name: string): string {
@@ -396,7 +396,8 @@ export function createBucketsRoutes(
       db.insert(s3AccessKeys).values(keyRow).run();
     }
 
-    const endpoint = resolveS3Endpoint(request, opts?.s3PublicUrl, opts?.s3Port);
+    const effective = getEffectiveS3PublicUrl(db, opts?.s3PublicUrl);
+    const endpoint = resolveS3Endpoint(request, effective.url, opts?.s3Port);
 
     const url = await generatePresignedUrl({
       endpoint,
